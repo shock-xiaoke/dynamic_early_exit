@@ -2,11 +2,24 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import math
 import sys
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Sequence
 
+from .conparex_suite import (
+    run_c1_capacity_sweep,
+    run_c2_bursty_pareto,
+    run_c3_kv_factorial,
+    run_c4_domain_shift,
+    run_c5_gain_and_theorems,
+    run_c6_smax_sensitivity,
+    run_conparex_synthetic_smoke,
+    write_conparex_audit,
+)
 from .experiments import (
     load_hardware_profile,
     run_e1_capacity_sweep,
@@ -19,6 +32,7 @@ from .experiments import (
     write_audit_manifest,
 )
 from .plotting import plot_all_from_directory
+from .plotting_conparex import plot_all_conparex
 from .recheck import run_cell_recheck, write_recheck_audit
 from .store_adapter import CellDataset, discover_server_cells, load_server_cell
 from .types import HardwareProfile
@@ -234,6 +248,160 @@ def _cmd_recheck(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_conparex_smoke(args: argparse.Namespace) -> int:
+    hw = _load_hw(args.hw)
+    out = Path(args.out).resolve()
+    manifest = run_conparex_synthetic_smoke(out, hw=hw)
+    figs = plot_all_conparex(out)
+    print(json.dumps(dict(manifest=manifest, figures=[str(f) for f in figs]), indent=2))
+    if not manifest["theorem1_all_passed"]:
+        print("ERROR: Theorem 1 audit failed!", file=sys.stderr)
+        return 2
+    if not manifest["resource_conservation_passed"]:
+        print("ERROR: Resource/timing conservation audit failed!", file=sys.stderr)
+        return 3
+    return 0
+
+
+def _cmd_conparex_server(args: argparse.Namespace) -> int:
+    cells_root = Path(args.cells_root).resolve()
+    out_root = Path(args.out).resolve()
+    hw = _load_hw(args.hw)
+    seeds = _parse_int_list(args.seeds)
+    exps = set(e.strip().upper() for e in args.experiments.split(",") if e.strip())
+    kv_caps = _parse_int_list(args.kv_capacities)
+    c1_loads = _parse_float_list(args.c1_loads) if args.c1_loads else None
+    c2_scales = _parse_float_list(args.c2_scales) if args.c2_scales else None
+    rotations = _parse_int_list(args.rotations)
+
+    allowed = {"C1", "C2", "C3", "C4", "C5", "C6"}
+    if not exps or not exps <= allowed:
+        raise ValueError(f"Choose experiments from {sorted(allowed)}; got {sorted(exps)}")
+    if not seeds or not rotations or not kv_caps or any(k <= 0 for k in kv_caps):
+        raise ValueError("Seeds, rotations, and positive KV capacities must be nonempty")
+    if any(s <= 0 or not math.isfinite(s) for s in (c1_loads or []) + (c2_scales or [])):
+        raise ValueError("Load multipliers must be finite and positive")
+
+    discovered = discover_server_cells(
+        cells_root,
+        models=args.models or None,
+        datasets=args.datasets or None,
+    )
+    if not discovered:
+        raise FileNotFoundError(
+            f"No completed cell stores found under {cells_root} matching models={args.models}, datasets={args.datasets}"
+        )
+
+    print(f"=== ConPAREX Server Suite ({len(discovered)} cell(s), exps={sorted(exps)}, seeds={seeds}) ===", flush=True)
+    loaded_by_model: Dict[str, Dict[str, CellDataset]] = {}
+    for run_dir, _ in discovered:
+        print(f"  LOAD {run_dir.name} (grid={args.every}) ...", flush=True)
+        cell = load_server_cell(run_dir, grid_every=args.every, verify_hashes=not args.no_verify_hashes)
+        loaded_by_model.setdefault(cell.model, {})[cell.dataset] = cell
+
+    all_audits: List[dict] = []
+    all_dfs: List = []
+
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        commit = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, timeout=5, check=True).stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        commit, dirty = "unavailable", None
+    out_root.mkdir(parents=True, exist_ok=True)
+    run_config = dict(
+        git_commit=commit,
+        tracked_code_dirty=dirty,
+        arguments={k: v for k, v in vars(args).items() if k != "func"},
+        hardware_profile=dataclasses.asdict(hw),
+        cells=[dict(model=c.model, dataset=c.dataset, budgets=c.budgets, grid_every=c.grid_every, store_sha256=c.store_sha256, source_dir=c.source_dir) for ds_map in loaded_by_model.values() for c in ds_map.values()],
+        c5_concurrency_design="fixed_arrivals_and_fixed_wait_high",
+        c2_comparison_kind="within_seed_interpolation_no_extrapolation",
+    )
+    (out_root / "run_config.json").write_text(json.dumps(run_config, indent=2) + "\n", encoding="utf-8")
+
+    for model_name, ds_map in loaded_by_model.items():
+        if args.datasets and set(args.datasets) - set(ds_map):
+            raise FileNotFoundError(f"{model_name}: missing requested datasets {sorted(set(args.datasets) - set(ds_map))}")
+        if "C4" in exps and len(ds_map) < 2:
+            raise ValueError("C4 needs at least two distinct dataset stores")
+        model_out = out_root / model_name
+        for ds_name, cell in ds_map.items():
+            cell_out = model_out / cell.cell_name
+            if "C1" in exps:
+                print(f"[C1] {cell.cell_name} ({hw.name}) ...", flush=True)
+                d1, a1 = run_c1_capacity_sweep(
+                    cell, hw, cell_out / "C1", load_multipliers=c1_loads, order_seeds=seeds, max_requests=args.max_requests
+                )
+                all_dfs.append(d1); all_audits.extend(a1)
+            if "C2" in exps:
+                print(f"[C2] {cell.cell_name} ({hw.name}) ...", flush=True)
+                d2, _, a2 = run_c2_bursty_pareto(
+                    cell, hw, cell_out / "C2", bursty_scales=c2_scales, order_seeds=seeds, max_requests=args.max_requests
+                )
+                all_dfs.append(d2); all_audits.extend(a2)
+            if "C3" in exps:
+                print(f"[C3] {cell.cell_name} ({hw.name}) ...", flush=True)
+                d3, _, a3 = run_c3_kv_factorial(
+                    cell, hw, cell_out / "C3", kv_capacities=kv_caps, order_seeds=seeds, max_requests=args.max_requests
+                )
+                all_dfs.append(d3); all_audits.extend(a3)
+            if "C5" in exps:
+                print(f"[C5] {cell.cell_name} ({hw.name}) ...", flush=True)
+                d5g, d5c, a5 = run_c5_gain_and_theorems(
+                    cell, hw, cell_out / "C5", order_seeds=seeds, rotations=rotations, max_requests=args.max_requests
+                )
+                all_dfs.extend([d5g, d5c]); all_audits.extend(a5)
+            if "C6" in exps:
+                print(f"[C6] {cell.cell_name} ({hw.name}) ...", flush=True)
+                d6, a6 = run_c6_smax_sensitivity(
+                    cell, hw, cell_out / "C6", order_seeds=seeds, max_requests=args.max_requests
+                )
+                all_dfs.append(d6); all_audits.extend(a6)
+            if not args.no_plot:
+                plot_all_conparex(cell_out)
+
+        if "C4" in exps and len(ds_map) >= 2:
+            pref_order = ["gsm8k", "math500_clean", "math500", "mmlu_pro"]
+            ordered: Dict[str, CellDataset] = {}
+            for k in pref_order:
+                if k in ds_map:
+                    ordered[k] = ds_map[k]
+            for k, v in ds_map.items():
+                if k not in ordered:
+                    ordered[k] = v
+            print(f"[C4] {model_name} cross-domain shift: {list(ordered.keys())} ...", flush=True)
+            d4, _, a4 = run_c4_domain_shift(
+                ordered, hw, model_out / "cross_domain" / "C4", stage_requests=args.c4_stage_requests, order_seeds=seeds
+            )
+            all_dfs.append(d4); all_audits.extend(a4)
+            if not args.no_plot:
+                plot_all_conparex(model_out / "cross_domain")
+
+    manifest = write_conparex_audit(
+        out_root=out_root,
+        audits=all_audits,
+        all_summary_dfs=all_dfs,
+        extra_meta=dict(
+            data_kind="real_server_stores",
+            cells_root=str(cells_root),
+            hardware=hw.name,
+            experiments=sorted(exps),
+            seeds=seeds,
+            rotations=rotations,
+            kv_capacities=kv_caps,
+        ),
+    )
+    print(json.dumps(manifest, indent=2), flush=True)
+    if not manifest["theorem1_all_passed"]:
+        print("ERROR: Theorem 1 audit failed!", file=sys.stderr)
+        return 2
+    if not manifest["resource_conservation_passed"]:
+        print("ERROR: Resource/timing conservation audit failed!", file=sys.stderr)
+        return 3
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="dynamic-parex", description="Lyapunov-PAREX Edge Serving Experiments CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -278,6 +446,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--V", type=float, default=5.0)
     p_rec.add_argument("--no-verify-hashes", action="store_true")
     p_rec.set_defaults(func=_cmd_recheck)
+
+    p_cs = sub.add_parser("conparex-smoke", help="Fast synthetic end-to-end verification of ConPAREX C1-C6 + plots")
+    p_cs.add_argument("--out", default="outputs/conparex_smoke")
+    p_cs.add_argument("--hw", default=None)
+    p_cs.set_defaults(func=_cmd_conparex_smoke)
+
+    p_cp = sub.add_parser("conparex-server", help="Run full ConPAREX journal suite (C1-C6) on real server stores")
+    p_cp.add_argument("--cells-root", required=True)
+    p_cp.add_argument("--out", required=True)
+    p_cp.add_argument("--hw", default=None)
+    p_cp.add_argument("--models", nargs="*", default=[])
+    p_cp.add_argument("--datasets", nargs="*", default=[])
+    p_cp.add_argument("--experiments", default="C1,C2,C3,C4,C5,C6")
+    p_cp.add_argument("--seeds", default="0-4")
+    p_cp.add_argument("--rotations", default="0-2", help="Budget rotations for C5 theorem audit")
+    p_cp.add_argument("--kv-capacities", default="16384,24576,32768,46080")
+    p_cp.add_argument("--c1-loads", default="", help="Optional override comma-separated C1 load multipliers")
+    p_cp.add_argument("--c2-scales", default="", help="Optional override comma-separated C2 bursty load scales")
+    p_cp.add_argument("--c4-stage-requests", type=int, default=500)
+    p_cp.add_argument("--every", type=int, default=512)
+    p_cp.add_argument("--max-requests", type=int, default=None)
+    p_cp.add_argument("--no-verify-hashes", action="store_true")
+    p_cp.add_argument("--no-plot", action="store_true")
+    p_cp.set_defaults(func=_cmd_conparex_server)
 
     return ap
 

@@ -603,6 +603,7 @@ class LyapunovParexPolicy(ServingPolicy):
 
         # 3. Update inner dynamic log-threshold controller (only if gate was open at dispatch)
         cap_hit = False
+        b_update_before = self.ctrl.b
         if session.gate_open_dispatch:
             cap_hit = self.ctrl.update(
                 q=q_val,
@@ -612,6 +613,8 @@ class LyapunovParexPolicy(ServingPolicy):
 
         return dict(
             s_star_complete=s_star_update,
+            b_update_before=b_update_before,
+            b_update_after=self.ctrl.b,
             q_feedback=q_val,
             q_valid_gate=session.gate_open_dispatch,
             cap_hit=cap_hit,
@@ -694,6 +697,7 @@ def make_simple_load_parex(
     forget_gamma: float = 0.995,
     controller_kind: str = "active",
     name: Optional[str] = None,
+    b_max: float = 0.5,
 ) -> LyapunovParexPolicy:
     shed_tag = "+Shed" if enable_kv_shedding else ""
     label = name or f"SimpleLoad-PAREX{shed_tag}"
@@ -705,7 +709,7 @@ def make_simple_load_parex(
             controller_kind=controller_kind,
             eta=eta,
             s_scale=s_scale,
-            b_max=0.5,
+            b_max=b_max,
             enable_kv_shedding=enable_kv_shedding,
             rho_shed=rho_shed,
             b_shed=b_shed,

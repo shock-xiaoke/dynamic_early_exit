@@ -82,7 +82,7 @@ def _make_two_req_preemption_fixture():
     # KV capacity fits both initially (~1500 tok each) then overflows as both grow -> guarantees preemption!
     hw = HardwareProfile(
         name="diag_tight_kv",
-        kv_capacity_tokens=3600,
+        kv_capacity_tokens=4800,
         max_batch_size=4,
         batch_alpha=0.10,
         kv_alpha=0.10,

@@ -1,123 +1,157 @@
-# 服务器运行手册
+# ConPAREX 服务器运行手册
 
 仓库：https://github.com/shock-xiaoke/dynamic_early_exit
 
-GitHub 仓库名为 `dynamic_early_exit`，Python 包和命令名仍为 `dynamic_parex` / `dynamic-parex`。
-先跑 Phase 0：CPU 仿真复用已有真实轨迹，不加载模型、不需要 GPU、不修改原始数据。
-Phase 1 是可选 vLLM HTTP 工具，本次尚未进行真实 GPU 验证。研究主张与验证范围见 [VALIDATION.md](VALIDATION.md)。
+当前包版本为 `0.2.0`。本次审查修正见 [CONPAREX_CODE_REVIEW.md](CONPAREX_CODE_REVIEW.md)。Phase 0 的 C1—C6 使用已有真实模型轨迹进行 CPU 仿真，不加载LLM，不占用GPU。
 
-## 1. 克隆、安装和预检
+## 0. 更新代码
 
-以下假设 stores 位于 `/mnt/primary/early-exit/main-experiments/cells`。若不同，修改 `CELLS_ROOT`。
-创建独立 CPU 环境，避免更改旧论文环境。
+如果四个Pod共用同一个代码目录，先在Pod 1执行本节，完成后再启动其他Pod；不要同时对同一个目录执行git更新。若代码目录不共享，每个Pod分别更新。
 
 ```bash
 export DP_ROOT=/mnt/primary/early-exit/code/dynamic_early_exit
-mkdir -p "$(dirname "$DP_ROOT")"
-git clone https://github.com/shock-xiaoke/dynamic_early_exit.git "$DP_ROOT"
+if [ ! -d "$DP_ROOT/.git" ]; then
+  mkdir -p "$(dirname "$DP_ROOT")"
+  git clone https://github.com/shock-xiaoke/dynamic_early_exit.git "$DP_ROOT"
+fi
 cd "$DP_ROOT"
+git pull --ff-only
+git rev-parse HEAD
+```
 
-conda create -n dynamic-parex-cpu python=3.11 -y
+原始数据仍需位于 `CELLS_ROOT` 下；每个cell有 `plan.json` 与 `store/manifest.json`、public traces、private gold。仓库不包含轨迹或模型权重。
+
+## 1. 每个Pod的环境准备
+
+在各Pod自己的终端或tmux会话执行。每个Pod必须能访问上述代码和原始数据目录。
+
+```bash
+set -eo pipefail
+export DP_ROOT=/mnt/primary/early-exit/code/dynamic_early_exit
+cd "$DP_ROOT"
 source "$(conda info --base)/etc/profile.d/conda.sh"
+if ! conda run -n dynamic-parex-cpu python --version >/dev/null 2>&1; then
+  conda create -n dynamic-parex-cpu python=3.11 -y
+fi
 conda activate dynamic-parex-cpu
 python -m pip install -e ".[dev]"
 
 export CONDA_ENV=dynamic-parex-cpu
 export CELLS_ROOT=/mnt/primary/early-exit/main-experiments/cells
+export RESULT_ROOT=/mnt/primary/early-exit/main-experiments/dynamic_parex
 export MPLBACKEND=Agg
+export SEEDS="0-4"
+export ROTATIONS="0-2"
+export KV_CAPACITIES="16384,24576,32768,46080"
+export C4_STAGE_REQUESTS=500
+export RUN_TAG=$(date +%Y%m%d_%H%M%S)
+unset MAX_REQUESTS C1_LOADS C2_SCALES
+mkdir -p "$RESULT_ROOT"
 bash scripts/preflight_server.sh
-python -m pytest -q
+python -c 'import dynamic_parex; print(dynamic_parex.__version__)'
 ```
 
-后续登录时重新激活环境并设置上述环境变量。无 conda 时可用 `python3 -m venv .venv` 和 `source .venv/bin/activate`，再安装相同依赖；脚本支持没有 conda 的环境。
+共享同一conda环境时，包安装可在Pod 1完成后供其他Pod复用；独立环境需各自安装。安装应在任务启动前完成。
 
-两项兼容测试依赖另外提供的旧代码和数据，服务器上可能显示 `SKIPPED`，不影响 Phase 0。需要运行时设置：
+先在一个Pod检查：
 
 ```bash
-export APEE_V03_SRC=/absolute/path/to/apee_paper_v03_dev/src
-export APEE_TRACE_STORE=/absolute/path/to/apee_paper_v03_dev/data/traces_v1
-python -m pytest -q tests/test_parity_v03.py -rs
+python -m pytest -v
 ```
 
-无数据也能运行合成检查：
+本次交付的本地检查为29项通过。服务器缺少单独提供的旧版PAREX代码或开发trace store时，两项兼容测试会SKIP，不影响C1—C6。可用 `APEE_V03_SRC`、`APEE_TRACE_STORE` 指定它们。合成端到端测试已包含C1—C6及作图；如需单独保存合成检查结果：
 
 ```bash
-python -m dynamic_parex.cli smoke --out outputs/synthetic_smoke
+python -m dynamic_parex.cli conparex-smoke --out outputs/conparex_smoke
 ```
 
-合成结果标记为 `synthetic_smoke_only`，不能作为真实模型性能结果。
+合成结果仅用于检查流程，不用于论文性能表。
 
-## 2. 输入数据
+## 2. 四Pod正式运行
 
-每个 cell 需要 `plan.json` 和 `store/manifest.json`，以及 `store/public/traces_block*.jsonl.gz`；评估 gold accuracy 还需要 `store/private/gold_block*.jsonl.gz`。
-程序按 plan 中的 `cell.model`、`cell.dataset` 筛选，并验证 manifest 中记录的哈希。目录名可以带后缀，例如 `mmlu_pro__long5000-v1`，筛选值以 plan 中的 `mmlu_pro` 为准。
-数据、模型权重和旧论文代码不在仓库中。gold 供私密评估使用，不作为策略输入。
+| Pod | 模型 | 实验 |
+| --- | --- | --- |
+| 1 | R1-Distill-Llama-8B | C1、C2、C4 |
+| 2 | Qwen3.5-9B | C1、C2、C4 |
+| 3 | R1-Distill-Llama-8B | C3、C5、C6 |
+| 4 | Qwen3.5-9B | C3、C5、C6 |
 
-## 3. 单模型、单数据集 Pilot
+每个Pod只执行自己的一段。所有正式命令取消 `MAX_REQUESTS` 限制；输出目录包含时间戳和Pod编号，不覆盖以前的四Pod实验。
+
+### Pod 1
 
 ```bash
-cd "$DP_ROOT"
-set -o pipefail
-RUN_ID=$(date +%Y%m%d_%H%M%S)
-export OUT=/mnt/primary/early-exit/main-experiments/dynamic_parex/pilot_r1_gsm8k_${RUN_ID}
-mkdir -p "$(dirname "$OUT")"
-
-MODELS="r1-distill-llama-8b" DATASETS="gsm8k" \
-EXPERIMENTS="E1,E2,E6" SEEDS="0" MAX_REQUESTS="300" \
-bash scripts/run_phase0_server.sh 2>&1 | tee "${OUT}.log"
+export MODELS="r1-distill-llama-8b"
+export DATASETS="gsm8k math500_clean mmlu_pro"
+export HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb.json"
+export OUT="$RESULT_ROOT/${RUN_TAG}_conparex_pod1_r1_C1C2C4"
+EXPERIMENTS="C1,C2,C4" bash scripts/run_conparex_server.sh 2>&1 | tee "${OUT}.log"
 ```
 
-只检查数值审计链路时，改为 `EXPERIMENTS="E6" MAX_REQUESTS="100"`。不保证固定分钟数。
-`MAX_REQUESTS` 限制每条回放流的请求数，不限制 store 的载入内存，也不减少实验参数组合数。
+### Pod 2
 
-检查输出：
+```bash
+export MODELS="qwen3.5-9b"
+export DATASETS="gsm8k math500_clean mmlu_pro"
+export HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb_qwen35.json"
+export OUT="$RESULT_ROOT/${RUN_TAG}_conparex_pod2_qwen_C1C2C4"
+EXPERIMENTS="C1,C2,C4" bash scripts/run_conparex_server.sh 2>&1 | tee "${OUT}.log"
+```
+
+### Pod 3
+
+```bash
+export MODELS="r1-distill-llama-8b"
+export DATASETS="gsm8k math500_clean mmlu_pro"
+export HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb.json"
+export OUT="$RESULT_ROOT/${RUN_TAG}_conparex_pod3_r1_C3C5C6"
+EXPERIMENTS="C3,C5,C6" bash scripts/run_conparex_server.sh 2>&1 | tee "${OUT}.log"
+```
+
+### Pod 4
+
+```bash
+export MODELS="qwen3.5-9b"
+export DATASETS="gsm8k math500_clean mmlu_pro"
+export HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb_qwen35.json"
+export OUT="$RESULT_ROOT/${RUN_TAG}_conparex_pod4_qwen_C3C5C6"
+EXPERIMENTS="C3,C5,C6" bash scripts/run_conparex_server.sh 2>&1 | tee "${OUT}.log"
+```
+
+默认C1负载：R1为0.5—1.6倍估算Full容量，Qwen为1.0—3.5倍；C2的Qwen突发流同时保留1.0与2.5倍。各方法在同一组合下使用相同到达流。C5并发扫描固定到达流和映射参数，仅改变物理并发上限及指定增益。三个预算轮换在C5增益扫描中使用，其他实验沿用默认轮换。
+
+硬件JSON是模拟假设，不等同硬件实测。若单请求所需KV超过指定池大小，程序明确报错，需检查预算/显存配置；不会静默裁剪出一个无法运行的请求。
+
+## 3. 每个Pod结束后的检查
 
 ```bash
 python - "$OUT" <<'PY'
 import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-a = json.loads((p / "theorem_audit_summary.json").read_text())
-print(json.dumps(a, indent=2))
-assert a["total_audited_runs"] > 0, "No runs were audited"
-assert a["theorem1_all_passed"], "Numerical audit failed"
-print("Figures:", len(list(p.rglob("*.png"))))
+out = pathlib.Path(sys.argv[1])
+a = json.loads((out / "conparex_audit_summary.json").read_text())
+assert a["total_summary_rows"] > 0
+assert a["total_audited_runs"] > 0
+assert a["theorem1_all_passed"], "分数反馈数值检查未通过"
+assert a["resource_conservation_passed"], "GPU/时间守恒检查未通过"
+print("核验通过：", out)
+print("运行汇总数：", a["total_summary_rows"], "控制器审计数：", a["total_audited_runs"])
+print("恒等式残差：", a["max_abs_identity_residual"])
+print("GPU守恒误差：", a["max_gpu_conservation_err_s"])
+print("时间守恒误差：", a["max_timing_conservation_err_s"])
+print("资源容差：", a["conservation_atol_s"], "+", a["conservation_rtol"], "×对应时间尺度")
 PY
 ls -lh "${OUT}_results.tgz" "${OUT}.log"
 ```
 
-输出包含各实验 CSV、审计 JSON、图表和 `${OUT}_results.tgz`。审计通过只说明这些运行中的数值不变量检查通过，不代替数学证明或真实 GPU 性能验证。
-使用新的输出目录，避免混合不同版本的结果。长任务可在 `tmux` 中运行。
+保留4份结果包和4份日志。归档包含 `run_config.json`，记录commit、是否有未提交修改、命令参数、硬件配置和输入store manifest哈希。脚本即使收到非零实验退出码，也会打包已写出的诊断结果，并保留非零退出状态；不能只看到tgz就认定成功。
 
-## 4. 正式 Phase 0
+C2同分歧表按种子分别在静态扫描范围内插值，超范围为NaN；它是描述性比较，不能把插值P95视作实际运行过的策略。C3另有 `c3_interactions.csv`，提供逐种子的差分交互量，正负由数据决定。C5振荡统计来自实际反馈更新前后的阈值。
 
-Pilot 检查通过后再扩大。两个模型分别运行，避免把单一模型硬件参数用于所有模型。
-默认硬件 JSON 是未标定的模拟假设；可以模拟对应配置，但不能将结果表述为对应硬件实测。
+## 4. 可选C7：服务器GPU上的HTTP集成工具
 
-```bash
-cd "$DP_ROOT"
-RUN_ID=$(date +%Y%m%d_%H%M%S)
-HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb.json" \
-OUT="/mnt/primary/early-exit/main-experiments/dynamic_parex/phase0_r1_${RUN_ID}" \
-MODELS="r1-distill-llama-8b" DATASETS="gsm8k math500_clean mmlu_pro" \
-EXPERIMENTS="E1,E2,E3,E4,E5,E6" SEEDS="0-4" E3_STAGE_REQUESTS="500" \
-bash scripts/run_phase0_server.sh
-```
+C7不是运行C1—C6的前置条件。本次没有真实GPU跑测；该工具按512-token分段请求，KV早停在HTTP操作之间生效，没有实现引擎内即时abort/缓存驱逐。跨策略APC缓存状态需独立控制；它不直接给出Gold准确率、完整推理分歧或streaming TTFT。
 
-```bash
-cd "$DP_ROOT"
-RUN_ID=$(date +%Y%m%d_%H%M%S)
-HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb_qwen35.json" \
-OUT="/mnt/primary/early-exit/main-experiments/dynamic_parex/phase0_qwen35_${RUN_ID}" \
-MODELS="qwen3.5-9b" DATASETS="gsm8k math500_clean mmlu_pro" \
-EXPERIMENTS="E1,E2,E3,E4,E5,E6" SEEDS="0-4" E3_STAGE_REQUESTS="500" \
-bash scripts/run_phase0_server.sh
-```
-
-大显存模拟对照可将 `HW_PROFILE` 改为 `$DP_ROOT/configs/hardware_a6000_48gb.json`。
-
-## 5. 可选 Phase 1：服务器 GPU 工具
-
-不是 Phase 0 的前置条件。在独立 Linux GPU 环境安装适配服务器 CUDA/驱动的 vLLM：
+在独立环境中安装适配服务器驱动/CUDA的vLLM：
 
 ```bash
 conda create -n dynamic-parex-vllm python=3.12 -y
@@ -127,7 +161,7 @@ python -m pip install vllm
 python -m pip install -e ".[dev,live]"
 ```
 
-终端一启动模型；也可将模型 ID 换为已有的本地权重路径：
+终端一：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve deepseek-ai/DeepSeek-R1-Distill-Llama-8B \
@@ -135,78 +169,18 @@ CUDA_VISIBLE_DEVICES=0 vllm serve deepseek-ai/DeepSeek-R1-Distill-Llama-8B \
   --max-model-len 10240 --port 8000
 ```
 
-终端二激活同一环境，重新设置 `DP_ROOT`、`CELLS_ROOT`，运行初步标定：
+终端二，激活同一环境并设置 `DP_ROOT`、`CELLS_ROOT`：
 
 ```bash
 cd "$DP_ROOT"
-STEP=calibrate MODEL="deepseek-ai/DeepSeek-R1-Distill-Llama-8B" \
-OUT=/mnt/primary/early-exit/main-experiments/dynamic_parex/phase1_r1 \
-bash scripts/run_phase1_live.sh
-```
-
-导出 prompt 并比较策略：
-
-```bash
 export PROMPTS_JSONL=/mnt/primary/early-exit/main-experiments/dynamic_parex/live_prompts_r1_math200.jsonl
 python -m dynamic_parex.live.export_prompts \
   --plan "$CELLS_ROOT/r1-distill-llama-8b__math500_clean/plan.json" \
   --model deepseek-ai/DeepSeek-R1-Distill-Llama-8B --out "$PROMPTS_JSONL" --limit 200
-
-STEP=serve ARRIVAL_RPS=0.35 MAX_CONCURRENCY=12 SLO_S=45.0 LYAP_V=5.0 LIMIT=200 \
-OUT=/mnt/primary/early-exit/main-experiments/dynamic_parex/phase1_r1 \
-bash scripts/run_phase1_live.sh
+STEP=all MODEL="deepseek-ai/DeepSeek-R1-Distill-Llama-8B" \
+ARRIVAL_RPS=0.35 MAX_CONCURRENCY=12 SLO_S=45 LIMIT=200 \
+OUT="/mnt/primary/early-exit/main-experiments/dynamic_parex/conparex_live_$(date +%Y%m%d_%H%M%S)" \
+bash scripts/run_conparex_live.sh
 ```
 
-输出 `live_*_requests.csv` 和 `live_*_summary.json`。当前不提供真实 disagreement/gold accuracy 或 streaming TTFT。HTTP 分段生成不保证与一次连续采样轨迹完全一致；APC 命中、KV 驻留和优雅早停效果需要实测。初步标定 JSON 也不能代替独立的模拟器保真度验证，详见 VALIDATION.md。
-
-## 6. 更新代码
-
-```bash
-cd "$DP_ROOT"
-git pull --ff-only
-python -m pip install -e ".[dev]"
-git rev-parse HEAD
-```
-
-记录每次运行的 commit SHA，原始 stores 保持只读，结果写到独立目录。
-
-## 7. 针对性复核：recheck
-
-此入口复用既有轨迹，运行静态EWMA目标扫描、简单负载规则、Lyapunov控制，以及三类控制器各自开启/关闭KV优雅早停的对照。无需GPU或重新采集轨迹。修复版改变了抢占恢复、资源记账及动态控制器默认增益，结果应写入新目录。
-
-先按第6节更新并激活 `dynamic-parex-cpu` 环境，然后设置：
-
-```bash
-export CONDA_ENV=dynamic-parex-cpu
-export CELLS_ROOT=/mnt/primary/early-exit/main-experiments/cells
-cd "$DP_ROOT"
-unset MAX_REQUESTS
-python -m dynamic_parex.cli recheck --help
-```
-
-R1-MMLU：
-
-```bash
-RUN_ID=$(date +%Y%m%d_%H%M%S)
-MODELS="r1-distill-llama-8b" DATASETS="mmlu_pro" \
-HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb.json" \
-OUT="/mnt/primary/early-exit/main-experiments/dynamic_parex/recheck_r1_mmlu_${RUN_ID}" \
-SEEDS="0-4" LOAD_SCALES="1.0" KV_CAPACITIES="16384,32768,46080" \
-bash scripts/run_recheck_server.sh
-```
-
-Qwen-MATH：
-
-```bash
-RUN_ID=$(date +%Y%m%d_%H%M%S)
-MODELS="qwen3.5-9b" DATASETS="math500_clean" \
-HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb_qwen35.json" \
-OUT="/mnt/primary/early-exit/main-experiments/dynamic_parex/recheck_qwen_math_${RUN_ID}" \
-SEEDS="0-4" LOAD_SCALES="1.0,2.5" KV_CAPACITIES="16384,24576,32768" \
-bash scripts/run_recheck_server.sh
-```
-
-`LOAD_SCALES` 缩放整条突发到达曲线；R2的KV对照使用所给缩放值中的最大值。各方法在同一实验组合下使用相同到达流。
-
-输出包括 `recheck_r1_pareto.csv`、`recheck_r2_kv_factorial.csv`、对应均值表及图，根目录有 `theorem_audit_summary.json`，并自动打包 `${OUT}_results.tgz`。
-除了 `total_audited_runs > 0` 和 `theorem1_all_passed == true`，还应检查 `resource_conservation_passed == true`。当前资源/时间残差检查阈值为 `1e-8`。
+先完成Phase 0的数据检查，再决定C7要支持哪项真实系统结论。初步HTTP标定不代替独立的模拟保真度验证。

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, List, Optional, Tuple
+from typing import Deque, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -238,7 +238,7 @@ class OnlineRiskPredictor:
         self.npos: int = 0
         self.nneg: int = 0
         self.first_fit: int = -1
-        self.fits: List[dict] = []
+        self.fits: Union[List[dict], Deque[dict]] = deque(maxlen=self.cfg.obs_window or 600) if self.cfg.mode == "ewma" else []
 
     def gate_open(self) -> bool:
         return self.fitted or not self.cfg.gate

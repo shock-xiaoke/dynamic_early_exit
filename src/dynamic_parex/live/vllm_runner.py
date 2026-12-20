@@ -1,4 +1,4 @@
-"""E7b: Live concurrent edge-serving runner against vLLM with Automatic Prefix Caching (APC).
+"""C7b: Experimental concurrent HTTP runner against vLLM with Automatic Prefix Caching (APC).
 
 Executes real concurrent bursty request streams against a live single-GPU vLLM server
 (`vllm serve ... --enable-prefix-caching`) using the EXACT same `ServingPolicy` implementations
@@ -8,13 +8,12 @@ Executes real concurrent bursty request streams against a live single-GPU vLLM s
 Key systems architecture:
   * Reasoning proceeds in 512-token segments (stopping early if `</think>` appears naturally).
   * At each checkpoint, a greedy trial readout appends `\n</think>\n\n` to the exact prompt+prefix.
-    With vLLM Automatic Prefix Caching (APC), the GPU reuses the live KV blocks of the prefix,
-    paying only the short readout suffix (~24-48 tokens) with zero deep-copy memory overhead.
+    Automatic Prefix Caching may reuse retained blocks. Cache hits and persistent KV residency
+    must be measured; client-side shedding takes effect between HTTP operations.
   * Real GPU telemetry (`kv_cache_usage_perc`, running/waiting queues, preemptions) is scraped
     live from vLLM's `/metrics` endpoint and fed directly to `LyapunovQueueScheduler` and
     `RiskSafeKVShedder`.
-  * Uses only Python stdlib (`concurrent.futures` + `urllib.request`) so it runs immediately in
-    the server's existing `edge-early-exit-v2` conda environment with zero extra packages.
+  * The HTTP transport uses Python stdlib; policy calculations also require the core package dependencies.
 """
 from __future__ import annotations
 
@@ -43,6 +42,7 @@ from ..baselines import (
     make_lyapunov_parex,
     make_static_parex,
 )
+from ..conparex import make_conparex
 from ..features import FunctionChecker
 from ..types import Checkpoint, RequestInfo
 from .calibrate_gpu import parse_vllm_kv_usage
@@ -135,7 +135,7 @@ class VLLMLiveClient:
             with urllib.request.urlopen(self.met_url, timeout=5.0) as resp:
                 return parse_vllm_kv_usage(resp.read().decode("utf-8"))
         except Exception:
-            return dict(kv_util=0.0, running=0, waiting=0, preemptions=0.0)
+            return dict(kv_util=0.0, running=0, waiting=0, preemptions=0.0, available=False)
 
     def generate_reasoning_chunk(
         self,
@@ -211,15 +211,37 @@ class LiveConcurrentHarness:
         self._active_sessions: Dict[int, Tuple[object, int, threading.Event]] = {}
         self._shed_targets: Dict[int, Tuple[int, float]] = {}
         self._waiting_count = 0
+        self._metrics_cache = dict(kv_util=0.0, running=0, waiting=0, preemptions=0.0)
+        self.telemetry_failures = 0
+
+    def _refresh_metrics(self, strict: bool = False) -> None:
+        try:
+            met = self.client.metrics()
+            if met.get("available", True) is False:
+                raise RuntimeError("vLLM metrics unavailable")
+            if not math.isfinite(float(met["kv_util"])):
+                raise RuntimeError("non-finite KV metric")
+            with self._lock:
+                self._metrics_cache = dict(met)
+        except Exception:
+            with self._lock:
+                self.telemetry_failures += 1
+            if strict:
+                raise RuntimeError("Cannot initialize vLLM telemetry; check /metrics")
+
+    def _poll_metrics(self, stop: threading.Event) -> None:
+        while not stop.wait(0.25):
+            self._refresh_metrics()
 
     def _sys_state(self, now_s: float) -> Tuple[SystemState, float]:
-        met = self.client.metrics()
+        # HTTP polling runs outside the policy mutex; workers read a snapshot.
+        met = self._metrics_cache
         kv_u = float(met["kv_util"])
         # Represent KV utilization in normalized 10000-unit capacity for live mode
         st = SystemState(
             now_s=now_s,
-            waiting_count=max(self._waiting_count, int(met["waiting"])),
-            active_count=max(len(self._active_sessions), int(met["running"])),
+            waiting_count=self._waiting_count,
+            active_count=len(self._active_sessions),
             max_batch_size=self.max_concurrency,
             kv_used_tokens=int(round(kv_u * 10000.0)),
             kv_capacity_tokens=10000,
@@ -246,9 +268,9 @@ class LiveConcurrentHarness:
             self._waiting_count = max(0, self._waiting_count - 1)
             sys_st, pre0 = self._sys_state(disp_s)
             kv_util_dispatch = float(sys_st.kv_utilization)
-            c0 = time.perf_counter()
+            c0 = time.thread_time()
             sess = self.policy.start_request(pos, info, checker, sys_st)
-            policy_cpu += time.perf_counter() - c0
+            policy_cpu += time.thread_time() - c0
             self._active_sessions[pos] = (sess, prompt_tok, cancel_ev)
 
         prefix = prompt
@@ -307,9 +329,9 @@ class LiveConcurrentHarness:
                     )
                     with self._lock:
                         sys_st, _ = self._sys_state(time.perf_counter() - t0_wall)
-                        c0 = time.perf_counter()
+                        c0 = time.thread_time()
                         dec = sess.observe(cp, sys_st)
-                        policy_cpu += time.perf_counter() - c0
+                        policy_cpu += time.thread_time() - c0
                         self._active_sessions[pos] = (sess, prompt_tok + reason_tok, cancel_ev)
 
                         # Check proactive risk-safe KV shedding across active requests
@@ -343,7 +365,7 @@ class LiveConcurrentHarness:
                 self._active_sessions.pop(pos, None)
                 self._shed_targets.pop(pos, None)
                 sys_end, pre1 = self._sys_state(fin_s)
-                c0 = time.perf_counter()
+                c0 = time.thread_time()
                 meta = self.policy.complete_request(
                     session=sess,
                     delivered_index=delivered_idx,
@@ -352,7 +374,7 @@ class LiveConcurrentHarness:
                     kv_token_share=sys_end.kv_utilization * (srv_s / max(1.0, self.slo_e2e_s)),
                     sys_state=sys_end,
                 )
-                policy_cpu += time.perf_counter() - c0
+                policy_cpu += time.thread_time() - c0
 
         return LiveRequestRecord(
             position=pos,
@@ -389,19 +411,27 @@ class LiveConcurrentHarness:
             b < a for a, b in zip(arrivals, arrivals[1:])
         ):
             raise ValueError("arrival_times_s must be finite, nonnegative, and sorted")
+        self._refresh_metrics(strict=True)
+        stop_monitor = threading.Event()
+        monitor = threading.Thread(target=self._poll_metrics, args=(stop_monitor,), daemon=True)
+        monitor.start()
         t0 = time.perf_counter()
         records: List[LiveRequestRecord] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_concurrency) as ex:
-            futs = []
-            for i, (item, arr_t) in enumerate(zip(items, arrivals)):
-                delay = t0 + arr_t - time.perf_counter()
-                if delay > 0.0:
-                    time.sleep(delay)
-                with self._lock:
-                    self._waiting_count += 1
-                futs.append(ex.submit(self._serve_one, i, item, arr_t, t0))
-            for fut in concurrent.futures.as_completed(futs):
-                records.append(fut.result())
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_concurrency) as ex:
+                futs = []
+                for i, (item, arr_t) in enumerate(zip(items, arrivals)):
+                    delay = t0 + arr_t - time.perf_counter()
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    with self._lock:
+                        self._waiting_count += 1
+                    futs.append(ex.submit(self._serve_one, i, item, arr_t, t0))
+                for fut in concurrent.futures.as_completed(futs):
+                    records.append(fut.result())
+        finally:
+            stop_monitor.set()
+            monitor.join(timeout=0.5)
         records.sort(key=lambda r: r.position)
         return records
 
@@ -414,18 +444,26 @@ def _build_live_policy(kind: str, slo_s: float, V: float) -> ServingPolicy:
     if kind == "laser":
         return ConcurrentLaserPolicy(LaserConfig(load_mode="total"), name="LASER")
     if kind == "static_parex":
-        return make_static_parex(0.02, name="Static-PAREX(s*=0.02)")
+        return make_static_parex(0.02, mode="ewma", s_scale=0.05, enable_kv_shedding=False, name="Static-EWMA(s*=0.02)")
+    if kind == "conparex_no_shed":
+        return make_conparex(enable_kv_shedding=False, name="ConPAREX(no-shed)")
+    if kind == "conparex":
+        return make_conparex(enable_kv_shedding=True, name="ConPAREX")
     if kind == "lyapunov_parex":
-        return make_lyapunov_parex(V=V, slo_e2e_s=slo_s, name=f"Lyapunov-PAREX(V={V:g})")
+        return make_lyapunov_parex(V=V, slo_e2e_s=slo_s, s_scale=0.05, enable_kv_shedding=True, name=f"Lyapunov-PAREX(V={V:g})+Shed")
     raise ValueError(f"unknown live policy: {kind}")
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="E7b Live concurrent vLLM edge-serving benchmark")
+    ap = argparse.ArgumentParser(description="C7b Live concurrent vLLM edge-serving benchmark (ConPAREX)")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", required=True)
     ap.add_argument("--prompts-jsonl", required=True, help="JSONL with {task_id, rendered_prompt, budget, prompt_tokens}")
-    ap.add_argument("--policy", choices=["full", "deer", "laser", "static_parex", "lyapunov_parex"], required=True)
+    ap.add_argument(
+        "--policy",
+        choices=["full", "deer", "laser", "static_parex", "conparex_no_shed", "conparex", "lyapunov_parex"],
+        required=True,
+    )
     ap.add_argument("--arrival-rps", type=float, default=0.35, help="Base arrival rate (req/s); surges 2.5x mid-stream")
     ap.add_argument("--bursty", action="store_true", help="Apply 3-phase low -> surge -> recovery arrival wave")
     ap.add_argument("--max-concurrency", type=int, default=12)
@@ -474,6 +512,7 @@ def main(argv=None) -> int:
         early_exit_rate=float(df["early"].mean()),
         shed_exits=int(df["shed_exit"].sum()),
         mean_policy_cpu_ms=float(1000.0 * df["policy_cpu_s"].mean()),
+        telemetry_failures=int(harness.telemetry_failures),
         theorem1_audit=asdict(aud) if aud is not None else None,
     )
     (out_dir / f"live_{a.policy}_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

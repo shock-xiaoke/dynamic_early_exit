@@ -157,12 +157,12 @@ class RequestOutcome:
     recompute_s: float
     reasoning_tokens: int
     readout_tokens: int
-    total_tokens: int
+    total_tokens: int              # generated_tokens + recompute_tokens (kept for backward compatibility)
     ref_tokens: int
     ref_serial_s: float
     gpu_busy_share_s: float        # exact share of wall GPU busy time (sums to total_gpu_busy_wall_s across all jobs)
     policy_cpu_s: float
-    # Controller & Lyapunov state
+    # Controller & outer-loop state
     s_star_dispatch: float
     s_star_complete: float
     b_dispatch: float
@@ -183,9 +183,12 @@ class RequestOutcome:
     harm: int
     rescue: int
     # Diagnostics
+    generated_tokens: int = 0      # reasoning_tokens + readout_tokens (excludes prefill-recomputed tokens)
     phase: int = 0
     fit_done: bool = False
     fit_converged: bool = True
     checker_calls: int = 0
     last_score: float = float("nan")
+    b_update_before: float = float("nan")
+    b_update_after: float = float("nan")
     extra: Dict[str, float] = field(default_factory=dict)

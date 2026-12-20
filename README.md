@@ -1,88 +1,53 @@
-# Lyapunov-PAREX (`dynamic_parex`)
+# ConPAREX (`dynamic_parex`)
 
-GitHub repository: https://github.com/shock-xiaoke/dynamic_early_exit
+Repository: https://github.com/shock-xiaoke/dynamic_early_exit
 
-**Research prototype.** The architecture and theoretical statements below are proposed extension claims, not established experimental conclusions. Passing numerical tests does not prove the tracking/stability theorems or a capacity-region improvement. Bundled hardware profiles are uncalibrated assumptions. Phase 0 replays recorded trajectories through a simulator; Phase 1 is an experimental HTTP harness and has not been validated here against a live GPU server. See [VALIDATION.md](VALIDATION.md) for the checked scope and remaining limits.
+**Research implementation.** C1-C6 are trace-driven CPU simulations with assumed hardware profiles. The numerical audits test implementation invariants; they do not prove universal tracking/stability claims. C7 is an experimental chunked HTTP harness: APC hits, cache residency and engine-level KV release are not guaranteed. See [CONPAREX_CODE_REVIEW.md](CONPAREX_CODE_REVIEW.md) for the reviewed changes and remaining scope.
 
-**Load- and KV-Aware Dynamic Risk-Controlled Early Exit for Edge LLM Reasoning Serving**
+**Concurrency-Safe Dynamic Risk-Budgeted Early Exit with Risk-Safe KV Reclamation for Edge LLM Reasoning Serving**
 
-This repository implements the journal extension of **PAREX** (`cs-paper-v0.3`) under **Scheme A (Lyapunov-PAREX)** for single-node edge GPU continuous-batching serving (targeting IEEE TMC / IEEE/ACM ToN / IEEE TPDS / IEEE JSAC).
+This repository implements **ConPAREX**, the edge-serving journal extension of **PAREX** (`cs-paper-v0.3`),
+including:
+- Full **Phase 0** discrete-event continuous-batching CPU experiments (**C1–C6**) directly reusing existing
+  server trace stores (`/mnt/primary/early-exit/main-experiments/cells/`);
+- Full **Phase 1** live single-GPU vLLM Automatic Prefix Caching (APC) calibration and concurrent serving
+  harness (**C7a / C7b**);
+- Automated finite-stream score checks, delayed-feedback gain diagnostics, **GPU/timing resource conservation**, and numerical parity checks with
+  `cs-paper-v0.3` in serial static mode.
 
----
-
-## 1. Core Contributions Beyond the Conference Version (PAREX)
-
-1. **Two-Timescale Lyapunov-PAREX Control Architecture**
-   - **Outer Loop (`lyapunov.py`)**: Formulates single-node edge LLM serving under stochastic/bursty arrivals and finite GPU KV-cache memory as a Lyapunov Drift-Plus-Penalty (DPP) problem with dimensionless latency-SLO virtual queue $Q_{\text{eff}}(\tau)$ and KV-cache occupancy virtual queue $M_{\text{eff}}(\tau)$. Minimizing the convex surrogate yields a closed-form dynamic risk target:
-     $$s^*_t = \operatorname{clip}_{[s_{\min}, s_{\max}]}\!\left(\frac{Q_{\text{eff}}(\tau)\,\hat{\kappa}_L(t) + \gamma_M M_{\text{eff}}(\tau)\,\hat{\kappa}_K(t)}{V}\right)$$
-     with online elasticity estimation $(\hat{\kappa}_L, \hat{\kappa}_K)$ (zero offline oracle tuning).
-   - **Inner Loop (`controller.py`)**: Concurrency-safe, fixed-scale dynamic log-threshold controller:
-     $$\ell_{t+1} = \min\Bigl\{\ell_{\max},\; \ell_t + \frac{\eta}{s_0}(s^*_t - q_t)\Bigr\}.$$
-     **Theorem 1 (Concurrent Finite-Stream Risk Bound)**: Under arbitrary concurrency $\le C_{\max}$, arbitrary non-stationary $s^*_t \in [s_{\min}, s_{\max}]$, and risk-safe KV shedding,
-     $$\frac{1}{N}\sum_{t=1}^N q_t \le \frac{1}{N}\sum_{t=1}^N s^*_t + \frac{C_{\max}(b_{\max} - s_{\min})}{N}.$$
-     **Theorem 2 (Non-Stationary Tracking)**: Constant step size $\eta$ achieves $O\bigl((\eta H)^{-1} + \eta V_{\text{loc}}(1+C_{\max}) + P_H/(\eta H)\bigr)$ dynamic tracking error under drifting target/domain path variation $P_H$, strictly outperforming decreasing step sizes $\eta_n \propto n^{-\gamma}$.
-     **Theorem 3 (Lyapunov Stability & $[O(1/V), O(V)]$ Tradeoff)**: Stabilizes the expanded capacity region $\Lambda_{\text{PAREX}} \supset \Lambda_{\text{Full}}$ with tunable $O(1/V)$ risk optimality vs. $O(V)$ queue/latency bound.
-2. **Non-Stationary EWMA Forgetting Predictor (`predictor.py`)**
-   - Replaces the hard request-200 freeze with bounded sliding-window causal quantile knots + exponentially-weighted ridge-logistic regression ($O(1)$ memory and $O(1)$ CPU refit latency), while remaining **bit-exact compatible** with `cs-paper-v0.3` in `mode="freeze"`.
-3. **Risk-Safe Graceful KV Shedding (`lyapunov.py`, `simulator.py`)**
-   - When GPU KV occupancy exceeds high-watermark $\rho_{\text{shed}} = 92\%$, instead of blindly evicting and recomputing running requests, Lyapunov-PAREX gracefully early-exits the lowest-risk active candidate while strictly preserving Theorem 1's invariant lower barrier.
-4. **Faithful Concurrent Baselines (`baselines.py`)**
-   - Implements full concurrent load-aware **LASER** (Tang et al., arXiv:2606.31580, Eqs. 5–8), **DEER@0.95**, **StaticBudget**, **Plain Full**, and **Static-PAREX** (`freeze200` and `continual`) under identical continuous-batching physics.
+For a concise technical specification and line-by-line audit checklist (for human or AI code review), see
+[CONPAREX_REVIEW_GUIDE.md](CONPAREX_REVIEW_GUIDE.md).
 
 ---
 
-## 2. Repository Layout
+## Key Components
 
-```text
-dynamic_parex/
-├── configs/
-│   ├── hardware_rtx4090_24gb.json        # RTX 4090 (24 GB) edge profile for R1-Distill-8B
-│   ├── hardware_rtx4090_24gb_qwen35.json # RTX 4090 (24 GB) edge profile for Qwen3.5-9B
-│   └── hardware_a6000_48gb.json          # RTX A6000 (48 GB) edge profile
-├── scripts/
-│   ├── preflight_server.sh               # Checks conda env, cells_root stores, GPU
-│   ├── run_phase0_server.sh              # Runs Phase 0 (E1-E6) on server trace stores
-│   └── run_phase1_live.sh                # Runs Phase 1 (E7a calibration + E7b live vLLM)
-├── src/dynamic_parex/
-│   ├── types.py                          # Dataclasses & HardwareProfile
-│   ├── features.py                       # cs-paper-v0.3 raw (z,u,r) & hinge features
-│   ├── predictor.py                      # freeze200 / continual / EWMA-forgetting Ridge-Logistic
-│   ├── controller.py                     # DynamicLogThresholdController + Theorem 1 auditor
-│   ├── lyapunov.py                       # LyapunovQueueScheduler + RiskSafeKVShedder
-│   ├── baselines.py                      # Full, Static, DEER, Concurrent LASER, Static/Lyapunov-PAREX
-│   ├── store_adapter.py                  # Read-only loader for server store/ cells + synthetic generator
-│   ├── workloads.py                      # Poisson, Bursty Wave, MMBP, Cross-Domain Shift streams
-│   ├── simulator.py                      # Discrete-event continuous-batching edge GPU simulator
-│   ├── experiments.py                    # E1-E6 experiment runners + Theorem 1/2/3 audit
-│   ├── plotting.py                       # Publication-ready PNG/PDF figures for E1-E6
-│   ├── cli.py                            # `dynamic-parex` CLI
-│   └── live/
-│       ├── calibrate_gpu.py              # E7a real GPU decode/KV/APC microbenchmark
-│       └── vllm_runner.py                # E7b async concurrent vLLM APC serving harness
-└── tests/                                # Pytest verification suite
-```
+- [src/dynamic_parex/conparex.py](src/dynamic_parex/conparex.py) — First-class **ConPAREX** API (`make_conparex`, `ConParexScheduler`, `ConParexConfig`).
+- [src/dynamic_parex/controller.py](src/dynamic_parex/controller.py) — Concurrency-safe fixed-scale `DynamicLogThresholdController` + Theorem 1 auditor + `DecreasingStepDynamicController`.
+- [src/dynamic_parex/predictor.py](src/dynamic_parex/predictor.py) — `cs-paper-v0.3`-faithful causal K1 features + EWMA forgetting / continual / freeze200 ridge-logistic predictor.
+- [src/dynamic_parex/lyapunov.py](src/dynamic_parex/lyapunov.py) — `SimpleLoadRuleScheduler` (`ConParexScheduler`), `select_risk_safe_kv_shed` (Theorem-1-safe KV reclamation), plus `LyapunovQueueScheduler` comparator.
+- [src/dynamic_parex/baselines.py](src/dynamic_parex/baselines.py) — `Full`, `StaticBudget`, `DEER@0.95`, full concurrent **LASER** (Tang et al., arXiv:2606.31580, Eqs. 5–8), `Static-PAREX`, `ConPAREX`, and `Lyapunov-PAREX`.
+- [src/dynamic_parex/simulator.py](src/dynamic_parex/simulator.py) — Continuous-batching edge GPU simulator with **in-place preemption resume** and **machine-precision GPU & timing conservation**.
+- [src/dynamic_parex/conparex_suite.py](src/dynamic_parex/conparex_suite.py) & [src/dynamic_parex/plotting_conparex.py](src/dynamic_parex/plotting_conparex.py) — Complete **C1–C6** journal experiment runners, automated matched-disagreement & 2×3 factorial delta tables, and PNG/PDF figures.
+- [src/dynamic_parex/live/](src/dynamic_parex/live/) — **C7a** GPU microbenchmark calibrator (`calibrate_gpu.py`), prompt exporter (`export_prompts.py`), and **C7b** live vLLM APC concurrent serving runner (`vllm_runner.py`).
 
 ---
 
-## 3. Quick Start
+## Quick Start
 
-### Local Tests & Synthetic Smoke Check
+### 1. Local Tests & Synthetic C1–C6 Smoke Check
 ```bash
 pip install -e ".[dev]"
 pytest -q
-python -m dynamic_parex.cli smoke --out outputs/synthetic_smoke
+python -m dynamic_parex.cli conparex-smoke --out outputs/conparex_smoke
 ```
 
-### Server Execution (Phase 0 & Phase 1)
-See [RUNBOOK_SERVER.md](RUNBOOK_SERVER.md) for complete copy-paste commands using the existing `/mnt/primary/early-exit/main-experiments/cells/` stores and RTX 4090 / A6000 GPUs.
-
-### Targeted Recheck After the Initial Four-Pod Experiments
-
-The updated simulator preserves request progress and policy sessions across preemption, keeps accumulated resource costs, and reports GPU/timing conservation residuals. The new `recheck` command compares a static EWMA target sweep, a simple load rule, and Lyapunov control, with independently enabled KV shedding. It also reports GPU time relative to paired concurrent Full runs in the R1 comparison block.
-
+### 2. Server Execution (Phase 0 CPU `C1–C6` & Phase 1 Live GPU `C7`)
 ```bash
-python -m dynamic_parex.cli recheck --help
-bash scripts/run_recheck_server.sh
-```
+# Phase 0 (CPU on existing server trace stores)
+bash scripts/run_conparex_server.sh
 
-Set the model, dataset, hardware profile, and a fresh output directory as described in [the recheck runbook](RUNBOOK_SERVER.md#7-针对性复核recheck). Previous experiment outputs use the earlier simulator and should be kept separate from recheck results. The updated checks establish implementation invariants on their test fixtures; comparative performance still requires running the recorded workloads.
+# Phase 1 (Live vLLM + APC on RTX 4090 / A6000)
+bash scripts/run_conparex_live.sh
+```
+See [RUNBOOK_SERVER.md](RUNBOOK_SERVER.md) and [CONPAREX_REVIEW_GUIDE.md](CONPAREX_REVIEW_GUIDE.md) for detailed multi-pod commands and audit criteria.

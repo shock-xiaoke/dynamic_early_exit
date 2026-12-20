@@ -1,10 +1,10 @@
 # Validation and experiment scope
 
-This is the initial server-delivery version of the existing `dynamic_parex` research prototype. The original source directory and recorded datasets are not modified. No model weights, trace stores, private gold labels, generated results, or old paper checkout are distributed in this repository.
+This server-delivery version includes the reviewed ConPAREX 0.2.0 research implementation. The original source directory and recorded datasets are not modified. No model weights, trace stores, private gold labels, generated results, or old paper checkout are distributed in this repository.
 
 ## What the checks establish
 
-- Delivery checks completed locally: **17 pytest tests passed** (including the optional old-checkout/real-store comparisons available on this machine), all four shell scripts passed `bash -n`, and the package built and installed successfully into an isolated target directory. These are CPU/local checks, not Linux GPU benchmarks.
+- Delivery checks completed locally: **29 pytest tests passed** (including the optional old-checkout/real-store comparisons available on this machine), all six shell scripts passed `bash -n`, and the package built and installed successfully into an isolated target directory. These are CPU/local checks, not Linux GPU benchmarks.
 - CPU tests exercise policy behavior, finite-stream numerical invariants, synthetic E1-E6 runs, plotting, and store loading.
 - Two optional compatibility tests compare against the separately available PAREX v0.3 checkout and a local trace store. On another machine they are skipped unless those inputs are provided. Set `APEE_V03_SRC` and `APEE_TRACE_STORE` to run them; the paths are not runtime dependencies.
 - A mock-client test checks that live-runner queue waiting is included in end-to-end latency. Requests keep their scheduled arrival time while executor workers are occupied.
@@ -34,3 +34,7 @@ See `RUNBOOK_SERVER.md` for commands and output locations.
 - Added static EWMA sweeps, a simple load rule, decoupled KV shedding, and the `recheck` CLI/server script. The R1 block normalizes GPU busy time to paired concurrent Full; the existing serial-reference field remains available under its explicit name and backward-compatible alias.
 - Dynamic controllers now use a default normalization scale of 0.05 in this implementation; this changes their effective gain relative to the initial four-Pod runs. Static paper-parity defaults remain covered by the compatibility tests.
 - The original four-Pod results are from the earlier simulator. The new suite still needs server-side replay before drawing revised performance conclusions.
+
+## ConPAREX review
+
+See [CONPAREX_CODE_REVIEW.md](CONPAREX_CODE_REVIEW.md) for the review findings and fixes. The new regressions cover configuration propagation, repeated preemption, partial progress, hard KV limits, actual feedback-update oscillation metrics, comparison interpolation, fixed-flow concurrency scans, and live telemetry locking. C7 remains experimental and has not been run here on a GPU.
