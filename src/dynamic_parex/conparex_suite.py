@@ -41,7 +41,7 @@ from .baselines import (
 from .conparex import make_conparex
 from .experiments import calibrate_slo_for_cell, write_audit_manifest
 from .simulator import EdgeGPUSimulator, SimulationResult
-from .store_adapter import CellDataset, generate_synthetic_cell
+from .store_adapter import CellDataset, generate_synthetic_cell, deterministic_question_order, rotate_budgets
 from .types import HardwareProfile
 from .workloads import (
     build_bursty_wave_workload,
@@ -384,6 +384,51 @@ def run_c2_bursty_pareto(
 # ==============================================================================
 # C3: 2x3 Decoupled KV Reclamation Factorial (Cannibalization vs Synergy)
 # ==============================================================================
+def plan_c3_kv_capacities(
+    cell: CellDataset,
+    hw: HardwareProfile,
+    kv_capacities: Sequence[int],
+    order_seeds: Sequence[int],
+    rotation: int = 0,
+    max_requests: Optional[int] = None,
+) -> dict:
+    """Check the shared C3 workload before any policy runs.
+
+    Use only resource metadata. Do not filter questions, change budgets, or
+    enlarge a requested pool. The bound covers every checkpoint readout so all
+    policies can be compared on the same complete request stream.
+    """
+    minimum = 0
+    witness = {}
+    for seed in order_seeds:
+        qids = deterministic_question_order(cell.test_qids, int(seed))
+        pairs = rotate_budgets(qids, cell.budgets, rotation)
+        if max_requests is not None:
+            pairs = pairs[:max_requests]
+        for qid, budget in pairs:
+            tr = cell.trajectories[qid]
+            length = tr.view_len(budget)
+            prefix = int(tr.prompt_tokens) + tr.n[:length]
+            raw_needed = prefix + tr.greedy_tok[:length] if hw.prefix_sharing_readout else 2 * prefix + tr.greedy_tok[:length]
+            idx = int(np.argmax(raw_needed))
+            required = hw.kv_tokens_rounded(int(raw_needed[idx]))
+            if required > minimum:
+                minimum = required
+                witness = dict(qid=qid, budget=int(budget), checkpoint=idx, order_seed=int(seed))
+    if not minimum:
+        raise ValueError(f"{cell.cell_name}: C3 has an empty request stream")
+    requested = list(dict.fromkeys(int(k) for k in kv_capacities))
+    return dict(
+        cell=cell.cell_name,
+        minimum_safe_kv_tokens=minimum,
+        requested_capacities=requested,
+        feasible_capacities=[k for k in requested if k >= minimum],
+        skipped_capacities=[k for k in requested if k < minimum],
+        witness=witness,
+        policy="skip_infeasible_pool_for_all_policies_keep_questions_and_budgets",
+    )
+
+
 def run_c3_kv_factorial(
     cell: CellDataset,
     hw: HardwareProfile,
@@ -395,6 +440,16 @@ def run_c3_kv_factorial(
     max_requests: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, List[dict]]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    capacity_plan = plan_c3_kv_capacities(cell, hw, kv_capacities, order_seeds, rotation, max_requests)
+    _write_json(out_dir / "c3_capacity_plan.json", capacity_plan)
+    pd.DataFrame([
+        dict(kv_capacity_tokens=k, feasible=k >= capacity_plan["minimum_safe_kv_tokens"], minimum_safe_kv_tokens=capacity_plan["minimum_safe_kv_tokens"])
+        for k in capacity_plan["requested_capacities"]
+    ]).to_csv(out_dir / "c3_capacity_preflight.csv", index=False)
+    if capacity_plan["skipped_capacities"]:
+        print(f"[C3 KV] {cell.cell_name}: skipping infeasible pools {capacity_plan['skipped_capacities']} for ALL policies; minimum safe pool={capacity_plan['minimum_safe_kv_tokens']}; {capacity_plan['witness']}", flush=True)
+    if not capacity_plan["feasible_capacities"]:
+        raise ValueError(f"{cell.cell_name}: no feasible C3 KV capacity; minimum {capacity_plan['minimum_safe_kv_tokens']}. Set KV_CAPACITIES to include a larger pool; see c3_capacity_plan.json")
     lscale = float(load_scale) if load_scale is not None else float(default_load_profile_for_model(cell.model)["c3_load_scale"])
     slo_s = calibrate_slo_for_cell(cell, hw)
     base_views = [(q, cell.budgets[(i + rotation) % len(cell.budgets)]) for i, q in enumerate(cell.test_qids)]
@@ -414,7 +469,7 @@ def run_c3_kv_factorial(
 
     rows: List[dict] = []
     audits: List[dict] = []
-    for kv_cap in kv_capacities:
+    for kv_cap in capacity_plan["feasible_capacities"]:
         hw_kv = dataclasses.replace(hw, name=f"{hw.name}_kv{kv_cap}", kv_capacity_tokens=int(kv_cap), slo_e2e_s=slo_s)
         sim = EdgeGPUSimulator(cell.trajectories, hw_kv, measure_policy_cpu=False, trace_stride=20)
         for seed in order_seeds:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dynamic-parex"
-version = "0.2.0"
+version = "0.2.1"
 description = "ConPAREX: Concurrency-safe dynamic risk-budgeted early exit with risk-safe KV reclamation for edge LLM reasoning serving"
 readme = "README.md"
 requires-python = ">=3.10"

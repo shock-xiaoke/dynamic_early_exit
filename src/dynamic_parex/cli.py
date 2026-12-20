@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Sequence
 
 from .conparex_suite import (
+    plan_c3_kv_capacities,
     run_c1_capacity_sweep,
     run_c2_bursty_pareto,
     run_c3_kv_factorial,
@@ -320,6 +321,20 @@ def _cmd_conparex_server(args: argparse.Namespace) -> int:
     )
     (out_root / "run_config.json").write_text(json.dumps(run_config, indent=2) + "\n", encoding="utf-8")
 
+    if "C3" in exps:
+        plans = []
+        for ds_map in loaded_by_model.values():
+            for cell in ds_map.values():
+                plan = plan_c3_kv_capacities(cell, hw, kv_caps, seeds, max_requests=args.max_requests)
+                plans.append(plan)
+                print(f"[C3 preflight] {cell.cell_name}: minimum={plan['minimum_safe_kv_tokens']}, feasible={plan['feasible_capacities']}, skipped={plan['skipped_capacities']}", flush=True)
+        (out_root / "c3_capacity_preflight.json").write_text(json.dumps(plans, indent=2) + "\n", encoding="utf-8")
+        impossible = [p for p in plans if not p["feasible_capacities"]]
+        if impossible:
+            raise ValueError(f"No feasible C3 capacity for {[p['cell'] for p in impossible]}; see c3_capacity_preflight.json and increase KV_CAPACITIES")
+
+    completed_cells = []
+
     for model_name, ds_map in loaded_by_model.items():
         if args.datasets and set(args.datasets) - set(ds_map):
             raise FileNotFoundError(f"{model_name}: missing requested datasets {sorted(set(args.datasets) - set(ds_map))}")
@@ -360,6 +375,12 @@ def _cmd_conparex_server(args: argparse.Namespace) -> int:
                 all_dfs.append(d6); all_audits.extend(a6)
             if not args.no_plot:
                 plot_all_conparex(cell_out)
+            if all_dfs and exps - {"C4"}:
+                completed_cells.append(dict(model=model_name, cell=cell.cell_name, experiments=sorted(exps - {"C4"})))
+                write_conparex_audit(
+                    out_root, all_audits, all_dfs,
+                    extra_meta=dict(data_kind="real_server_stores", run_complete=False, completed_cells=completed_cells, experiments=sorted(exps)),
+                )
 
         if "C4" in exps and len(ds_map) >= 2:
             pref_order = ["gsm8k", "math500_clean", "math500", "mmlu_pro"]
@@ -390,6 +411,8 @@ def _cmd_conparex_server(args: argparse.Namespace) -> int:
             seeds=seeds,
             rotations=rotations,
             kv_capacities=kv_caps,
+            run_complete=True,
+            completed_cells=completed_cells,
         ),
     )
     print(json.dumps(manifest, indent=2), flush=True)

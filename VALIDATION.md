@@ -1,10 +1,10 @@
 # Validation and experiment scope
 
-This server-delivery version includes the reviewed ConPAREX 0.2.0 research implementation. The original source directory and recorded datasets are not modified. No model weights, trace stores, private gold labels, generated results, or old paper checkout are distributed in this repository.
+This server-delivery version includes the reviewed ConPAREX 0.2.1 research implementation. The original source directory and recorded datasets are not modified. No model weights, trace stores, private gold labels, generated results, or old paper checkout are distributed in this repository.
 
 ## What the checks establish
 
-- Delivery checks completed locally: **29 pytest tests passed** (including the optional old-checkout/real-store comparisons available on this machine), all six shell scripts passed `bash -n`, and the package built and installed successfully into an isolated target directory. These are CPU/local checks, not Linux GPU benchmarks.
+- Delivery checks completed locally: **32 pytest tests passed** (including the optional old-checkout/real-store comparisons available on this machine), all six shell scripts passed `bash -n`, and the package built and installed successfully into an isolated target directory. These are CPU/local checks, not Linux GPU benchmarks.
 - CPU tests exercise policy behavior, finite-stream numerical invariants, synthetic E1-E6 runs, plotting, and store loading.
 - Two optional compatibility tests compare against the separately available PAREX v0.3 checkout and a local trace store. On another machine they are skipped unless those inputs are provided. Set `APEE_V03_SRC` and `APEE_TRACE_STORE` to run them; the paths are not runtime dependencies.
 - A mock-client test checks that live-runner queue waiting is included in end-to-end latency. Requests keep their scheduled arrival time while executor workers are occupied.
@@ -38,3 +38,7 @@ See `RUNBOOK_SERVER.md` for commands and output locations.
 ## ConPAREX review
 
 See [CONPAREX_CODE_REVIEW.md](CONPAREX_CODE_REVIEW.md) for the review findings and fixes. The new regressions cover configuration propagation, repeated preemption, partial progress, hard KV limits, actual feedback-update oscillation metrics, comparison interpolation, fixed-flow concurrency scans, and live telemetry locking. C7 remains experimental and has not been run here on a GPU.
+
+## 0.2.1 C3 feasibility fix
+
+Added a regression reproducing a 16,480-token single-request footprint under a 16,384-token pool. C3 now plans the shared workload before running policies, records and skips infeasible pool points consistently for every policy, and fails early if no requested pool is feasible. Questions and budgets remain unchanged. The CLI persists partial per-cell audits and marks final completion explicitly.

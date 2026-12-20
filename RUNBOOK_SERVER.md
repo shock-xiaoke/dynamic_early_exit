@@ -2,7 +2,7 @@
 
 仓库：https://github.com/shock-xiaoke/dynamic_early_exit
 
-当前包版本为 `0.2.0`。本次审查修正见 [CONPAREX_CODE_REVIEW.md](CONPAREX_CODE_REVIEW.md)。Phase 0 的 C1—C6 使用已有真实模型轨迹进行 CPU 仿真，不加载LLM，不占用GPU。
+当前包版本为 `0.2.1`。本次审查修正见 [CONPAREX_CODE_REVIEW.md](CONPAREX_CODE_REVIEW.md)。Phase 0 的 C1—C6 使用已有真实模型轨迹进行 CPU 仿真，不加载LLM，不占用GPU。
 
 ## 0. 更新代码
 
@@ -59,7 +59,7 @@ python -c 'import dynamic_parex; print(dynamic_parex.__version__)'
 python -m pytest -v
 ```
 
-本次交付的本地检查为29项通过。服务器缺少单独提供的旧版PAREX代码或开发trace store时，两项兼容测试会SKIP，不影响C1—C6。可用 `APEE_V03_SRC`、`APEE_TRACE_STORE` 指定它们。合成端到端测试已包含C1—C6及作图；如需单独保存合成检查结果：
+本次交付的本地检查为32项通过。服务器缺少单独提供的旧版PAREX代码或开发trace store时，两项兼容测试会SKIP，不影响C1—C6。可用 `APEE_V03_SRC`、`APEE_TRACE_STORE` 指定它们。合成端到端测试已包含C1—C6及作图；如需单独保存合成检查结果：
 
 ```bash
 python -m dynamic_parex.cli conparex-smoke --out outputs/conparex_smoke
@@ -129,6 +129,7 @@ python - "$OUT" <<'PY'
 import json, pathlib, sys
 out = pathlib.Path(sys.argv[1])
 a = json.loads((out / "conparex_audit_summary.json").read_text())
+assert a["run_complete"], "这是部分结果，整轮尚未完成"
 assert a["total_summary_rows"] > 0
 assert a["total_audited_runs"] > 0
 assert a["theorem1_all_passed"], "分数反馈数值检查未通过"
@@ -184,3 +185,21 @@ bash scripts/run_conparex_live.sh
 ```
 
 先完成Phase 0的数据检查，再决定C7要支持哪项真实系统结论。初步HTTP标定不代替独立的模拟保真度验证。
+
+## 5. C3单请求容量预检与中断补跑
+
+0.2.1会在任何C3任务运行前输出每个cell的最小安全KV池和可行/不可行容量，并保存根目录 `c3_capacity_preflight.json`、各C3目录的 `c3_capacity_plan.json` 和 `c3_capacity_preflight.csv`。这里的需求包含prompt、已分配推理预算内的检查点，以及答案读出。它不是模型参数的显存。
+
+不可行容量对所有方法一致跳过，保留全部题目和预算，也不暗中增大容量。所有容量均不可行时，在开始模拟前报错并列出最低要求。比较结果时只使用实际执行的容量点，不能把缺失点填成零。
+
+每完成一个cell，根目录保存 `run_complete=false` 的进度审计；全部所选实验完成后才变为true。旧0.2.0结果不具备该进度标记。
+
+若日志显示GSM8K的C3/C5/C6已完成、进入MATH的C3后失败，可保留旧包，并在新输出目录补跑剩余两个数据集：
+
+```bash
+export DATASETS="math500_clean mmlu_pro"
+export OUT="$RESULT_ROOT/$(date +%Y%m%d_%H%M%S)_conparex_pod3_r1_remaining"
+EXPERIMENTS="C3,C5,C6" bash scripts/run_conparex_server.sh 2>&1 | tee "${OUT}.log"
+```
+
+旧归档是部分结果，不能因已生成tgz就认定整个任务审计通过；其已完成GSM8K的CSV与图仍可保留，与补跑结果分别提交分析。
