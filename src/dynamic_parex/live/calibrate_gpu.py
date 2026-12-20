@@ -45,6 +45,7 @@ def parse_vllm_kv_usage(metrics_text: str) -> dict:
         preemptions=0.0,
         prefix_cache_hits=0.0,
         prefix_cache_queries=0.0,
+        prefix_cache_hit_rate=float("nan"),
     )
     for line in metrics_text.splitlines():
         if not line or line.startswith("#"):
@@ -69,6 +70,8 @@ def parse_vllm_kv_usage(metrics_text: str) -> dict:
             out["prefix_cache_hits"] = fval
         elif key.startswith("vllm:gpu_prefix_cache_queries_total") or key.startswith("vllm:prefix_cache_queries_total"):
             out["prefix_cache_queries"] = fval
+        elif key.startswith("vllm:gpu_prefix_cache_hit_rate") or key.startswith("vllm:prefix_cache_hit_rate"):
+            out["prefix_cache_hit_rate"] = fval
     return out
 
 
@@ -163,16 +166,19 @@ def benchmark_vllm_http(
     warm_med = float(np.median(warm_times))
     dq = float(met_after_apc.get("prefix_cache_queries", 0.0) - met_before_apc.get("prefix_cache_queries", 0.0))
     dh = float(met_after_apc.get("prefix_cache_hits", 0.0) - met_before_apc.get("prefix_cache_hits", 0.0))
-    apc_hit_rate = (dh / dq) if dq > 0.0 else float("nan")
+    gauge_hr = float(met_after_apc.get("prefix_cache_hit_rate", float("nan")))
+    apc_hit_rate = (dh / dq) if dq > 0.0 else gauge_hr
 
     # Fit tpot_s / tpot_base = 1 + batch_alpha * (m - 1) + kv_alpha * rho_est
+    # Add light ridge penalty so large-KV GPUs (e.g. 48 GB A6000) do not push batch_alpha into kv_alpha.
     base_rows = [r for r in rows if r["batch_size"] == 1]
     base_tpot = float(np.median([r["tpot_s"] for r in base_rows])) if base_rows else float(np.median([r["tpot_s"] for r in rows]))
-    X = np.array([[r["batch_size"] - 1.0, (r["batch_size"] * r["prompt_words"] * 1.3) / max(1.0, float(kv_capacity_tokens))] for r in rows])
-    y = np.array([r["tpot_s"] / max(1e-6, base_tpot) - 1.0 for r in rows])
-    coef, *_ = np.linalg.lstsq(X, y, rcond=None)
-    batch_alpha = float(np.clip(coef[0], 0.005, 0.5))
-    kv_alpha = float(np.clip(coef[1], 0.0, 1.0))
+    X = np.array([[r["batch_size"] - 1.0, (r["batch_size"] * r["prompt_words"] * 1.3) / max(1.0, float(kv_capacity_tokens))] for r in rows], dtype=float)
+    y = np.array([r["tpot_s"] / max(1e-6, base_tpot) - 1.0 for r in rows], dtype=float)
+    ridge = np.diag([1e-4, 0.25])
+    coef = np.linalg.solve(X.T @ X + ridge, X.T @ y)
+    batch_alpha = float(np.clip(coef[0], 0.01, 0.5))
+    kv_alpha = float(np.clip(coef[1], 0.0, 0.35))
 
     max_m = max(int(r["batch_size"]) for r in rows)
     peak_agg_tps = float(max(r["agg_tok_per_s"] for r in rows if r["batch_size"] == max_m))
@@ -229,15 +235,31 @@ def main(argv=None) -> int:
     )
 
     if a.cell_dir:
-        caps, slos = [], []
+        caps, slos, tok_caps = [], [], []
         for cd in a.cell_dir:
             cell = load_server_cell(Path(cd), grid_every=512, verify_hashes=False)
             views = [(q, cell.budgets[i % len(cell.budgets)]) for i, q in enumerate(cell.test_qids)]
             caps.append(estimate_full_capacity_rps(cell.trajectories, views, hw_cal))
             slos.append(calibrate_slo_for_cell(cell, hw_cal))
-        cap_rps = float(np.median(caps))
+            # Direct physical upper bound from measured aggregate decode tok/s on this live GPU
+            mean_tok = float(
+                np.mean(
+                    [
+                        float(cell.trajectories[q].n[cell.trajectories[q].view_len(B) - 1])
+                        + float(cell.trajectories[q].greedy_tok[cell.trajectories[q].view_len(B) - 1])
+                        for q, B in views[:500]
+                    ]
+                )
+            )
+            tok_caps.append(float(cal["peak_agg_tok_per_s"]) / max(1.0, mean_tok))
+        cap_model = float(np.median(caps))
+        cap_measured = float(np.median(tok_caps))
+        # Never exceed the GPU's physically measured aggregate token throughput
+        cap_rps = min(cap_model, cap_measured)
         slo_s = float(np.median(slos))
         hw_cal = dataclasses.replace(hw_cal, slo_e2e_s=slo_s)
+        cal["estimated_full_cap_rps_model"] = cap_model
+        cal["estimated_full_cap_rps_measured"] = cap_measured
         cal["estimated_full_cap_rps"] = cap_rps
         cal["recommended_arrival_rps"] = float(cap_rps * float(a.load_scale))
         cal["calibrated_slo_e2e_s"] = slo_s

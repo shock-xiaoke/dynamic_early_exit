@@ -106,7 +106,7 @@ class VLLMLiveClient:
         model: str,
         forced_suffix: str = "\n</think>\n\n",
         think_end_tag: str = "</think>",
-        timeout_s: float = 600.0,
+        timeout_s: float = 3600.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.comp_url = self.base_url + "/v1/completions"
@@ -564,6 +564,7 @@ class LiveConcurrentHarness:
         apc_q_end = float(self._metrics_cache.get("prefix_cache_queries", apc_q_start))
         dq = max(0.0, apc_q_end - apc_q_start)
         dh = max(0.0, apc_hits_end - apc_hits_start)
+        gauge_hr = float(self._metrics_cache.get("prefix_cache_hit_rate", float("nan")))
         kv_vals = [float(t["kv_util"]) for t in self.metrics_trace] if self.metrics_trace else [0.0]
 
         self.run_stats = dict(
@@ -574,7 +575,7 @@ class LiveConcurrentHarness:
             mean_kv_util=float(np.mean(kv_vals)),
             apc_hits_delta=dh,
             apc_queries_delta=dq,
-            apc_hit_rate=(dh / dq) if dq > 0.0 else float("nan"),
+            apc_hit_rate=(dh / dq) if dq > 0.0 else gauge_hr,
         )
         records.sort(key=lambda r: r.position)
         return records
@@ -706,6 +707,7 @@ def main(argv=None) -> int:
     ap.add_argument("--grid-every", type=int, default=512)
     ap.add_argument("--max-answer-tokens", type=int, default=192)
     ap.add_argument("--kv-shed-watermark", type=float, default=0.92)
+    ap.add_argument("--request-timeout-s", type=float, default=3600.0, help="Per-HTTP completion timeout in seconds")
     ap.add_argument("--slo-s", type=float, default=45.0)
     ap.add_argument("--V", type=float, default=5.0)
     ap.add_argument("--limit", type=int, default=180)
@@ -740,7 +742,7 @@ def main(argv=None) -> int:
         arrival_seed=a.arrival_seed,
     )
 
-    client = VLLMLiveClient(a.base_url, a.model)
+    client = VLLMLiveClient(a.base_url, a.model, timeout_s=a.request_timeout_s)
     if a.wait_idle:
         client.wait_until_idle(timeout_s=120.0)
     if a.warmup:
