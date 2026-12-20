@@ -1,0 +1,22 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Experiment outputs & local scratch
+outputs/
+results/
+*.tgz
+*.tar.gz
+*.log
+.DS_Store
+Thumbs.db
