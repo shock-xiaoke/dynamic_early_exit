@@ -22,7 +22,8 @@ BASE_HW="${BASE_HW:-$REPO_ROOT/configs/hardware_rtx4090_24gb.json}"
 OUT="${OUT:-/mnt/primary/early-exit/main-experiments/dynamic_parex/live4090_$(date +%Y%m%d_%H%M%S)}"
 PORT="${PORT:-8000}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-10240}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-14336}"
+HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-900}"
 MAX_BUDGET="${MAX_BUDGET:-}"
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"
 RUN_CALIBRATE="${RUN_CALIBRATE:-1}"
@@ -131,6 +132,21 @@ PY
   fi
 fi
 
+# Ensure MAX_MODEL_LEN covers the longest exported prompt + budget + answer guard
+META_JSON="${PROMPTS_JSONL%.jsonl}_meta.json"
+if [[ -f "$META_JSON" ]]; then
+  REQ_LEN="$(python - "$META_JSON" <<'PY'
+import json, sys
+print(int(json.loads(open(sys.argv[1]).read()).get("max_required_model_len", 0)))
+PY
+)"
+  if [[ "$REQ_LEN" -gt "$MAX_MODEL_LEN" ]]; then
+    NEW_LEN=$(( ((REQ_LEN + 511) / 512) * 512 ))
+    echo "NOTE: Bumping MAX_MODEL_LEN from $MAX_MODEL_LEN to $NEW_LEN to fit max_required_model_len=$REQ_LEN"
+    MAX_MODEL_LEN="$NEW_LEN"
+  fi
+fi
+
 # 2. Start local vLLM server with Automatic Prefix Caching & guaranteed shutdown trap
 VLLM_PID=""
 cleanup() {
@@ -164,10 +180,11 @@ VLLM_PID=$!
 
 BASE_URL="http://127.0.0.1:${PORT}"
 READY=0
-for i in $(seq 1 150); do
+MAX_POLLS=$(( (HEALTH_TIMEOUT_S + 1) / 2 ))
+for i in $(seq 1 "$MAX_POLLS"); do
   if ! kill -0 "$VLLM_PID" 2>/dev/null; then
-    echo "ERROR: vLLM exited prematurely! Last 50 lines of $VLLM_LOG:" >&2
-    tail -n 50 "$VLLM_LOG" >&2 || true
+    echo "ERROR: vLLM exited prematurely! Last 80 lines of $VLLM_LOG:" >&2
+    tail -n 80 "$VLLM_LOG" >&2 || true
     exit 1
   fi
   if curl -fsS "${BASE_URL}/health" >/dev/null 2>&1; then
@@ -175,11 +192,14 @@ for i in $(seq 1 150); do
     echo "vLLM server is healthy after $((i * 2))s."
     break
   fi
+  if (( i % 15 == 0 )); then
+    echo "  waiting for vLLM startup ($((i * 2))s / ${HEALTH_TIMEOUT_S}s)..."
+  fi
   sleep 2
 done
 if [[ "$READY" -ne 1 ]]; then
-  echo "ERROR: vLLM health check timed out after 300s! Tail of $VLLM_LOG:" >&2
-  tail -n 50 "$VLLM_LOG" >&2 || true
+  echo "ERROR: vLLM health check timed out after ${HEALTH_TIMEOUT_S}s! Tail of $VLLM_LOG:" >&2
+  tail -n 80 "$VLLM_LOG" >&2 || true
   exit 1
 fi
 
