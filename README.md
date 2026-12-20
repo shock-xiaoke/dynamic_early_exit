@@ -75,3 +75,14 @@ python -m dynamic_parex.cli smoke --out outputs/synthetic_smoke
 
 ### Server Execution (Phase 0 & Phase 1)
 See [RUNBOOK_SERVER.md](RUNBOOK_SERVER.md) for complete copy-paste commands using the existing `/mnt/primary/early-exit/main-experiments/cells/` stores and RTX 4090 / A6000 GPUs.
+
+### Targeted Recheck After the Initial Four-Pod Experiments
+
+The updated simulator preserves request progress and policy sessions across preemption, keeps accumulated resource costs, and reports GPU/timing conservation residuals. The new `recheck` command compares a static EWMA target sweep, a simple load rule, and Lyapunov control, with independently enabled KV shedding. It also reports GPU time relative to paired concurrent Full runs in the R1 comparison block.
+
+```bash
+python -m dynamic_parex.cli recheck --help
+bash scripts/run_recheck_server.sh
+```
+
+Set the model, dataset, hardware profile, and a fresh output directory as described in [the recheck runbook](RUNBOOK_SERVER.md#7-针对性复核recheck). Previous experiment outputs use the earlier simulator and should be kept separate from recheck results. The updated checks establish implementation invariants on their test fixtures; comparative performance still requires running the recorded workloads.

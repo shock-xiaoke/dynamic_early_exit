@@ -26,6 +26,8 @@ from .lyapunov import (
     LyapunovQueueScheduler,
     LyapunovStateSnapshot,
     ShedCandidate,
+    SimpleLoadRuleConfig,
+    SimpleLoadRuleScheduler,
     select_risk_safe_kv_shed,
 )
 from .predictor import OnlineRiskPredictor, PredictorConfig, PredictorSnapshot
@@ -386,28 +388,36 @@ class _ParexSession(PolicySession):
 class ParexRuntimeConfig:
     name: str = "Lyapunov-PAREX"
     dynamic_s_star: bool = True
-    # Static target (used when dynamic_s_star=False)
+    # Outer scheduler kind: 'static' | 'simple_load' | 'lyapunov'
+    # When dynamic_s_star=False, automatically treated as 'static' for backward compatibility.
+    scheduler_kind: str = "lyapunov"
+    # Static target (used when scheduler_kind == 'static' or dynamic_s_star=False)
     static_s_star: float = 0.02
     # Controller parameters
     controller_kind: str = "active"      # 'active' | 'decreasing' | 'fixed'
     eta: float = 0.05
     b_max: float = 0.5
-    s_scale: Optional[float] = None      # default s_min (or static_s_star when static)
+    s_scale: Optional[float] = None      # default: 0.05 for dynamic (gain eta/s0=1.0), static_s_star for static
     b0: Optional[float] = None
     dec_gamma: float = 0.75
     dec_n0: float = 100.0
+    # Decoupled Risk-Safe Graceful KV Shedding (works independently on static, simple_load, and lyapunov!)
+    enable_kv_shedding: Optional[bool] = None   # None -> inherit lyapunov.enable_kv_shedding when lyapunov, else False
+    rho_shed: float = 0.92
+    b_shed: float = 0.25
     # Sub-configs
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
     lyapunov: LyapunovConfig = field(default_factory=LyapunovConfig)
+    simple_load: SimpleLoadRuleConfig = field(default_factory=SimpleLoadRuleConfig)
 
 
 class LyapunovParexPolicy(ServingPolicy):
-    """Unified PAREX & Lyapunov-PAREX serving policy (Scheme A + static/ablation configurations).
+    """Unified PAREX family supporting Static-PAREX, SimpleLoadRule-PAREX, and Lyapunov-PAREX,
+    with independently decoupled Risk-Safe Graceful KV Shedding.
 
     When `dynamic_s_star=False`, `predictor.mode='freeze'`, `predictor.freeze_after=200`,
-    `controller_kind='active'`, and `lyapunov.enable_kv_shedding=False`, this reproduces
-    ACL `cs-paper-v0.3` (Static-PAREX) identically in serial serving and extends it cleanly
-    to concurrent serving.
+    `controller_kind='active'`, and `enable_kv_shedding=False`, this reproduces ACL
+    `cs-paper-v0.3` (Static-PAREX) bit-for-bit in serial serving.
     """
 
     observes_intermediate_checkpoints = True
@@ -417,20 +427,43 @@ class LyapunovParexPolicy(ServingPolicy):
         self.cfg = cfg or ParexRuntimeConfig()
         self.name = self.cfg.name
         self.predictor = OnlineRiskPredictor(self.cfg.predictor)
-        self.dynamic = bool(self.cfg.dynamic_s_star)
-        self.scheduler = LyapunovQueueScheduler(self.cfg.lyapunov) if self.dynamic else None
-        self.supports_kv_shedding = bool(self.cfg.lyapunov.enable_kv_shedding) if self.dynamic else False
 
-        if self.dynamic:
-            s_min = self.cfg.lyapunov.s_min
-            s_max = self.cfg.lyapunov.s_max
-            s_scale = self.cfg.s_scale if self.cfg.s_scale is not None else s_min
-            b0 = self.cfg.b0 if self.cfg.b0 is not None else s_min
-        else:
+        if not self.cfg.dynamic_s_star or self.cfg.scheduler_kind == "static":
+            self.scheduler_kind = "static"
+            self.dynamic = False
+            self.scheduler = None
             s_min = self.cfg.static_s_star
             s_max = self.cfg.static_s_star
             s_scale = self.cfg.s_scale if self.cfg.s_scale is not None else self.cfg.static_s_star
             b0 = self.cfg.b0 if self.cfg.b0 is not None else self.cfg.static_s_star
+        elif self.cfg.scheduler_kind == "simple_load":
+            self.scheduler_kind = "simple_load"
+            self.dynamic = True
+            self.scheduler = SimpleLoadRuleScheduler(self.cfg.simple_load)
+            s_min = self.cfg.simple_load.s_min
+            s_max = self.cfg.simple_load.s_max
+            s_scale = self.cfg.s_scale if self.cfg.s_scale is not None else 0.05
+            b0 = self.cfg.b0 if self.cfg.b0 is not None else s_min
+        elif self.cfg.scheduler_kind == "lyapunov":
+            self.scheduler_kind = "lyapunov"
+            self.dynamic = True
+            self.scheduler = LyapunovQueueScheduler(self.cfg.lyapunov)
+            s_min = self.cfg.lyapunov.s_min
+            s_max = self.cfg.lyapunov.s_max
+            # Default s_scale=0.05 keeps effective gain eta/s0 = 1.0 under concurrency C_max=16,
+            # avoiding delayed-feedback bang-bang oscillation while keeping exact Theorem 1 slack unchanged.
+            s_scale = self.cfg.s_scale if self.cfg.s_scale is not None else 0.05
+            b0 = self.cfg.b0 if self.cfg.b0 is not None else s_min
+        else:
+            raise ValueError(f"unknown scheduler_kind: {self.cfg.scheduler_kind}")
+
+        if self.cfg.enable_kv_shedding is not None:
+            self.supports_kv_shedding = bool(self.cfg.enable_kv_shedding)
+        else:
+            self.supports_kv_shedding = bool(self.cfg.lyapunov.enable_kv_shedding) if self.scheduler_kind == "lyapunov" else False
+
+        self._rho_shed = float(self.cfg.rho_shed if self.cfg.enable_kv_shedding is not None else self.cfg.lyapunov.rho_shed)
+        self._b_shed = float(self.cfg.b_shed if self.cfg.enable_kv_shedding is not None else self.cfg.lyapunov.b_shed)
 
         if self.cfg.controller_kind == "active":
             self.ctrl = DynamicLogThresholdController(
@@ -499,7 +532,7 @@ class LyapunovParexPolicy(ServingPolicy):
     ) -> Optional[Tuple[int, int, float]]:
         if not self.supports_kv_shedding:
             return None
-        if sys_state.kv_utilization < self.cfg.lyapunov.rho_shed:
+        if sys_state.kv_utilization < self._rho_shed:
             return None
         candidates: List[ShedCandidate] = []
         for sess, kv_held in active_sessions:
@@ -521,7 +554,7 @@ class LyapunovParexPolicy(ServingPolicy):
             candidates=candidates,
             controller_b=self.ctrl.b,
             controller_above_safety=self.ctrl.above_safety_line(),
-            b_shed=self.cfg.lyapunov.b_shed,
+            b_shed=self._b_shed,
             b_max=self.cfg.b_max,
         )
         if chosen is None:
@@ -612,20 +645,83 @@ def make_static_parex(
     s_star: float = 0.02,
     mode: str = "freeze",
     freeze_after: Optional[int] = 200,
+    forget_gamma: float = 0.995,
     eta: float = 0.05,
+    s_scale: Optional[float] = None,
     b_max: float = 0.5,
+    enable_kv_shedding: bool = False,
+    rho_shed: float = 0.92,
+    b_shed: float = 0.25,
     name: Optional[str] = None,
 ) -> LyapunovParexPolicy:
-    label = name or f"Static-PAREX({mode},s*={s_star:g})"
+    shed_tag = "+Shed" if enable_kv_shedding else ""
+    label = name or f"Static-PAREX({mode},s*={s_star:g}){shed_tag}"
     return LyapunovParexPolicy(
         ParexRuntimeConfig(
             name=label,
             dynamic_s_star=False,
+            scheduler_kind="static",
             static_s_star=s_star,
             eta=eta,
+            s_scale=s_scale,
             b_max=b_max,
-            predictor=PredictorConfig(mode=mode, freeze_after=freeze_after),
-            lyapunov=LyapunovConfig(enable_kv_shedding=False),
+            enable_kv_shedding=enable_kv_shedding,
+            rho_shed=rho_shed,
+            b_shed=b_shed,
+            predictor=PredictorConfig(
+                mode=mode,
+                freeze_after=freeze_after if mode == "freeze" else None,
+                forget_gamma=forget_gamma,
+            ),
+            lyapunov=LyapunovConfig(enable_kv_shedding=enable_kv_shedding, rho_shed=rho_shed, b_shed=b_shed),
+        )
+    )
+
+
+def make_simple_load_parex(
+    s_min: float = 0.01,
+    s_max: float = 0.10,
+    wait_low: float = 1.0,
+    wait_high: float = 16.0,
+    kv_low: float = 0.72,
+    kv_high: float = 0.92,
+    eta: float = 0.05,
+    s_scale: float = 0.05,
+    enable_kv_shedding: bool = False,
+    rho_shed: float = 0.92,
+    b_shed: float = 0.25,
+    predictor_mode: str = "ewma",
+    forget_gamma: float = 0.995,
+    controller_kind: str = "active",
+    name: Optional[str] = None,
+) -> LyapunovParexPolicy:
+    shed_tag = "+Shed" if enable_kv_shedding else ""
+    label = name or f"SimpleLoad-PAREX{shed_tag}"
+    return LyapunovParexPolicy(
+        ParexRuntimeConfig(
+            name=label,
+            dynamic_s_star=True,
+            scheduler_kind="simple_load",
+            controller_kind=controller_kind,
+            eta=eta,
+            s_scale=s_scale,
+            b_max=0.5,
+            enable_kv_shedding=enable_kv_shedding,
+            rho_shed=rho_shed,
+            b_shed=b_shed,
+            predictor=PredictorConfig(
+                mode=predictor_mode,
+                freeze_after=200 if predictor_mode == "freeze" else None,
+                forget_gamma=forget_gamma,
+            ),
+            simple_load=SimpleLoadRuleConfig(
+                s_min=s_min,
+                s_max=s_max,
+                wait_low=wait_low,
+                wait_high=wait_high,
+                kv_low=kv_low,
+                kv_high=kv_high,
+            ),
         )
     )
 
@@ -636,8 +732,11 @@ def make_lyapunov_parex(
     s_min: float = 0.01,
     s_max: float = 0.10,
     eta: float = 0.05,
+    s_scale: float = 0.05,
     gamma_M: float = 2.5,
     enable_kv_shedding: bool = True,
+    rho_shed: float = 0.92,
+    b_shed: float = 0.25,
     predictor_mode: str = "ewma",
     forget_gamma: float = 0.995,
     controller_kind: str = "active",
@@ -648,10 +747,14 @@ def make_lyapunov_parex(
         ParexRuntimeConfig(
             name=label,
             dynamic_s_star=True,
+            scheduler_kind="lyapunov",
             controller_kind=controller_kind,
             eta=eta,
             b_max=0.5,
-            s_scale=s_min,
+            s_scale=s_scale,
+            enable_kv_shedding=enable_kv_shedding,
+            rho_shed=rho_shed,
+            b_shed=b_shed,
             predictor=PredictorConfig(
                 mode=predictor_mode,
                 freeze_after=200 if predictor_mode == "freeze" else None,
@@ -664,6 +767,8 @@ def make_lyapunov_parex(
                 slo_e2e_s=slo_e2e_s,
                 gamma_M=gamma_M,
                 enable_kv_shedding=enable_kv_shedding,
+                rho_shed=rho_shed,
+                b_shed=b_shed,
             ),
         )
     )

@@ -141,11 +141,11 @@ class RequestOutcome:
     regime: str
     budget: int
     arrival_s: float
-    dispatch_s: float
+    dispatch_s: float              # first time admitted to GPU (preserved across preemptions)
     finish_s: float
-    queue_wait_s: float
-    service_s: float
-    e2e_latency_s: float
+    queue_wait_s: float            # total time spent in waiting queue (initial + preempted re-queue waits)
+    service_s: float               # total active GPU time (prefill + decode + readouts + recompute)
+    e2e_latency_s: float           # exact queue_wait_s + service_s == finish_s - arrival_s
     slo_met: bool
     exit_index: int
     endpoint_index: int
@@ -160,7 +160,7 @@ class RequestOutcome:
     total_tokens: int
     ref_tokens: int
     ref_serial_s: float
-    gpu_busy_share_s: float
+    gpu_busy_share_s: float        # exact share of wall GPU busy time (sums to total_gpu_busy_wall_s across all jobs)
     policy_cpu_s: float
     # Controller & Lyapunov state
     s_star_dispatch: float

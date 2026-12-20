@@ -216,6 +216,80 @@ class LyapunovQueueScheduler:
         self.n_completions += 1
 
 
+@dataclass
+class SimpleLoadRuleConfig:
+    """Stateless queue + KV pressure comparator (no virtual queues, no Lyapunov V, no elasticity fit)."""
+    s_min: float = 0.01
+    s_max: float = 0.10
+    wait_low: float = 1.0              # start ramping once waiting >= wait_low
+    wait_high: float = 16.0            # hit s_max once waiting >= wait_high
+    kv_low: float = 0.72               # start ramping once KV util >= kv_low
+    kv_high: float = 0.92              # hit s_max once KV util >= kv_high
+    max_log_step: Optional[float] = 0.35
+
+
+class SimpleLoadRuleScheduler:
+    """Simple instantaneous queue/KV linear pressure rule (key ablation against full Lyapunov outer loop)."""
+
+    def __init__(self, cfg: Optional[SimpleLoadRuleConfig] = None):
+        self.cfg = cfg or SimpleLoadRuleConfig()
+        if not (0.0 < self.cfg.s_min <= self.cfg.s_max <= 0.5):
+            raise ValueError("require 0 < s_min <= s_max <= 0.5")
+        self.current_s_star: float = self.cfg.s_min
+        self.path_variation_log_s: float = 0.0
+        self.n_dispatches: int = 0
+        self.n_completions: int = 0
+
+    def compute_s_star(
+        self,
+        waiting_count: int,
+        active_count: int,
+        max_batch_size: int,
+        kv_utilization: float,
+        estimated_backlog_s: Optional[float] = None,
+        commit: bool = True,
+    ) -> LyapunovStateSnapshot:
+        cfg = self.cfg
+        u_q = min(1.0, max(0.0, (float(waiting_count) - cfg.wait_low) / max(1e-6, cfg.wait_high - cfg.wait_low)))
+        u_kv = min(1.0, max(0.0, (float(kv_utilization) - cfg.kv_low) / max(1e-6, cfg.kv_high - cfg.kv_low)))
+        pressure = max(u_q, u_kv)
+        target_s = cfg.s_min + (cfg.s_max - cfg.s_min) * pressure
+
+        if cfg.max_log_step is not None and self.n_dispatches > 0:
+            prev_log = math.log(self.current_s_star)
+            cand_log = math.log(target_s)
+            delta = max(-cfg.max_log_step, min(cfg.max_log_step, cand_log - prev_log))
+            target_s = min(cfg.s_max, max(cfg.s_min, math.exp(prev_log + delta)))
+
+        if commit:
+            if self.n_dispatches > 0:
+                self.path_variation_log_s += abs(math.log(target_s) - math.log(self.current_s_star))
+            self.current_s_star = target_s
+            self.n_dispatches += 1
+
+        return LyapunovStateSnapshot(
+            s_star=target_s,
+            Q_eff=u_q,
+            M_eff=u_kv,
+            Z_lat=0.0,
+            Z_kv=0.0,
+            Q_phys=u_q,
+            M_phys=u_kv,
+            kappa_L=0.0,
+            kappa_K=0.0,
+        )
+
+    def observe_completion(
+        self,
+        e2e_latency_s: float,
+        service_s: float,
+        kv_utilization: float,
+        s_star_used: float,
+        kv_token_share: float = 0.0,
+    ) -> None:
+        self.n_completions += 1
+
+
 @dataclass(frozen=True)
 class ShedCandidate:
     request_id: int

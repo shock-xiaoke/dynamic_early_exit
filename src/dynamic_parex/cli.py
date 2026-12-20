@@ -19,6 +19,7 @@ from .experiments import (
     write_audit_manifest,
 )
 from .plotting import plot_all_from_directory
+from .recheck import run_cell_recheck, write_recheck_audit
 from .store_adapter import CellDataset, discover_server_cells, load_server_cell
 from .types import HardwareProfile
 
@@ -35,6 +36,10 @@ def _parse_int_list(raw: str) -> List[int]:
         else:
             out.append(int(part))
     return out
+
+
+def _parse_float_list(raw: str) -> List[float]:
+    return [float(x.strip()) for x in raw.split(",") if x.strip()]
 
 
 def _load_hw(hw_path: str | None) -> HardwareProfile:
@@ -166,6 +171,69 @@ def _cmd_plot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_recheck(args: argparse.Namespace) -> int:
+    cells_root = Path(args.cells_root).resolve()
+    out_root = Path(args.out).resolve()
+    hw = _load_hw(args.hw)
+    seeds = _parse_int_list(args.seeds)
+    load_scales = _parse_float_list(args.load_scales)
+    kv_caps = _parse_int_list(args.kv_capacities)
+
+    discovered = discover_server_cells(
+        cells_root,
+        models=args.models or None,
+        datasets=args.datasets or None,
+    )
+    if not discovered:
+        raise FileNotFoundError(
+            f"No completed cell stores found under {cells_root} matching models={args.models}, datasets={args.datasets}"
+        )
+
+    print(f"=== Targeted Go/No-Go Recheck ({len(discovered)} cell(s), seeds={seeds}, load_scales={load_scales}) ===", flush=True)
+    all_r1, all_r2, all_audits = [], [], []
+    for run_dir, _ in discovered:
+        print(f"  LOAD {run_dir.name} (grid={args.every}) ...", flush=True)
+        cell = load_server_cell(run_dir, grid_every=args.every, verify_hashes=not args.no_verify_hashes)
+        cell_out = out_root / cell.model / cell.cell_name
+        print(f"  RUN recheck R1+R2 on {cell.cell_name} ({hw.name}) ...", flush=True)
+        df_r1, df_r2, aud = run_cell_recheck(
+            cell=cell,
+            hw=hw,
+            out_dir=cell_out,
+            order_seeds=seeds,
+            load_scales=load_scales,
+            kv_capacities=kv_caps,
+            max_requests=args.max_requests,
+            V=args.V,
+        )
+        all_r1.append(df_r1)
+        all_r2.append(df_r2)
+        all_audits.extend(aud)
+
+    manifest = write_recheck_audit(
+        out_root=out_root,
+        audits=all_audits,
+        all_r1=all_r1,
+        all_r2=all_r2,
+        extra_meta=dict(
+            data_kind="real_server_stores",
+            cells_root=str(cells_root),
+            hardware=hw.name,
+            seeds=seeds,
+            load_scales=load_scales,
+            kv_capacities=kv_caps,
+        ),
+    )
+    print(json.dumps(manifest, indent=2), flush=True)
+    if not manifest["theorem1_all_passed"]:
+        print("ERROR: Theorem 1 audit failed!", file=sys.stderr)
+        return 2
+    if not manifest["resource_conservation_passed"]:
+        print("ERROR: Simulator resource/timing conservation audit failed!", file=sys.stderr)
+        return 3
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="dynamic-parex", description="Lyapunov-PAREX Edge Serving Experiments CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -195,6 +263,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_plot.add_argument("--dir", required=True)
     p_plot.add_argument("--out", default=None)
     p_plot.set_defaults(func=_cmd_plot)
+
+    p_rec = sub.add_parser("recheck", help="Run targeted Go/No-Go recheck (Static-EWMA sweep, SimpleLoadRule, 2x3 KV shedding)")
+    p_rec.add_argument("--cells-root", required=True)
+    p_rec.add_argument("--out", required=True)
+    p_rec.add_argument("--hw", default=None, help="Hardware profile JSON")
+    p_rec.add_argument("--models", nargs="*", default=[])
+    p_rec.add_argument("--datasets", nargs="*", default=[])
+    p_rec.add_argument("--seeds", default="0-4")
+    p_rec.add_argument("--load-scales", default="1.0", help="Comma-separated multipliers of Full capacity (e.g. 1.0,2.5 for Qwen)")
+    p_rec.add_argument("--kv-capacities", default="16384,32768,46080", help="Comma-separated KV capacities for R2 factorial")
+    p_rec.add_argument("--every", type=int, default=512)
+    p_rec.add_argument("--max-requests", type=int, default=None)
+    p_rec.add_argument("--V", type=float, default=5.0)
+    p_rec.add_argument("--no-verify-hashes", action="store_true")
+    p_rec.set_defaults(func=_cmd_recheck)
 
     return ap
 

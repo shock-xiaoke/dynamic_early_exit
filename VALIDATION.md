@@ -4,7 +4,7 @@ This is the initial server-delivery version of the existing `dynamic_parex` rese
 
 ## What the checks establish
 
-- Delivery checks completed locally: **14 pytest tests passed** (including the optional old-checkout/real-store comparisons available on this machine), all three shell scripts passed `bash -n`, and the package built and installed successfully into an isolated target directory. These are CPU/local checks, not Linux GPU benchmarks.
+- Delivery checks completed locally: **17 pytest tests passed** (including the optional old-checkout/real-store comparisons available on this machine), all four shell scripts passed `bash -n`, and the package built and installed successfully into an isolated target directory. These are CPU/local checks, not Linux GPU benchmarks.
 - CPU tests exercise policy behavior, finite-stream numerical invariants, synthetic E1-E6 runs, plotting, and store loading.
 - Two optional compatibility tests compare against the separately available PAREX v0.3 checkout and a local trace store. On another machine they are skipped unless those inputs are provided. Set `APEE_V03_SRC` and `APEE_TRACE_STORE` to run them; the paths are not runtime dependencies.
 - A mock-client test checks that live-runner queue waiting is included in end-to-end latency. Requests keep their scheduled arrival time while executor workers are occupied.
@@ -26,3 +26,11 @@ This is the initial server-delivery version of the existing `dynamic_parex` rese
 - Preflight now fails when core Phase-0 dependencies are missing.
 
 See `RUNBOOK_SERVER.md` for commands and output locations.
+
+## Targeted recheck update
+
+- Synced the simulator's preemption/resume changes, accumulated GPU/readout accounting, and separate queue/service timing from the local research source.
+- Added regression tests that force preemption, check that each session starts once and checkpoints are not replayed, and verify GPU/time/readout conservation on the fixtures.
+- Added static EWMA sweeps, a simple load rule, decoupled KV shedding, and the `recheck` CLI/server script. The R1 block normalizes GPU busy time to paired concurrent Full; the existing serial-reference field remains available under its explicit name and backward-compatible alias.
+- Dynamic controllers now use a default normalization scale of 0.05 in this implementation; this changes their effective gain relative to the initial four-Pod runs. Static paper-parity defaults remain covered by the compatibility tests.
+- The original four-Pod results are from the earlier simulator. The new suite still needs server-side replay before drawing revised performance conclusions.

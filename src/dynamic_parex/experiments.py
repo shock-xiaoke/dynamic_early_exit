@@ -94,7 +94,14 @@ def _trace_to_df(res: SimulationResult, extra: Optional[dict] = None) -> pd.Data
 def _audit_entry(exp_id: str, label: str, res: SimulationResult) -> Optional[dict]:
     if res.theorem1_audit is None:
         return None
-    row = dict(experiment=exp_id, label=label, policy=res.policy_name, hardware=res.hardware_name)
+    row = dict(
+        experiment=exp_id,
+        label=label,
+        policy=res.policy_name,
+        hardware=res.hardware_name,
+        gpu_conservation_err_s=float(res.summary.get("gpu_conservation_err_s", 0.0)),
+        timing_conservation_err_s=float(res.summary.get("timing_conservation_err_s", 0.0)),
+    )
     row.update(res.theorem1_audit)
     return row
 

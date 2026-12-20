@@ -169,3 +169,44 @@ git rev-parse HEAD
 ```
 
 记录每次运行的 commit SHA，原始 stores 保持只读，结果写到独立目录。
+
+## 7. 针对性复核：recheck
+
+此入口复用既有轨迹，运行静态EWMA目标扫描、简单负载规则、Lyapunov控制，以及三类控制器各自开启/关闭KV优雅早停的对照。无需GPU或重新采集轨迹。修复版改变了抢占恢复、资源记账及动态控制器默认增益，结果应写入新目录。
+
+先按第6节更新并激活 `dynamic-parex-cpu` 环境，然后设置：
+
+```bash
+export CONDA_ENV=dynamic-parex-cpu
+export CELLS_ROOT=/mnt/primary/early-exit/main-experiments/cells
+cd "$DP_ROOT"
+unset MAX_REQUESTS
+python -m dynamic_parex.cli recheck --help
+```
+
+R1-MMLU：
+
+```bash
+RUN_ID=$(date +%Y%m%d_%H%M%S)
+MODELS="r1-distill-llama-8b" DATASETS="mmlu_pro" \
+HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb.json" \
+OUT="/mnt/primary/early-exit/main-experiments/dynamic_parex/recheck_r1_mmlu_${RUN_ID}" \
+SEEDS="0-4" LOAD_SCALES="1.0" KV_CAPACITIES="16384,32768,46080" \
+bash scripts/run_recheck_server.sh
+```
+
+Qwen-MATH：
+
+```bash
+RUN_ID=$(date +%Y%m%d_%H%M%S)
+MODELS="qwen3.5-9b" DATASETS="math500_clean" \
+HW_PROFILE="$DP_ROOT/configs/hardware_rtx4090_24gb_qwen35.json" \
+OUT="/mnt/primary/early-exit/main-experiments/dynamic_parex/recheck_qwen_math_${RUN_ID}" \
+SEEDS="0-4" LOAD_SCALES="1.0,2.5" KV_CAPACITIES="16384,24576,32768" \
+bash scripts/run_recheck_server.sh
+```
+
+`LOAD_SCALES` 缩放整条突发到达曲线；R2的KV对照使用所给缩放值中的最大值。各方法在同一实验组合下使用相同到达流。
+
+输出包括 `recheck_r1_pareto.csv`、`recheck_r2_kv_factorial.csv`、对应均值表及图，根目录有 `theorem_audit_summary.json`，并自动打包 `${OUT}_results.tgz`。
+除了 `total_audited_runs > 0` 和 `theorem1_all_passed == true`，还应检查 `resource_conservation_passed == true`。当前资源/时间残差检查阈值为 `1e-8`。
