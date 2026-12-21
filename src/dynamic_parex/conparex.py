@@ -72,6 +72,12 @@ class ConParexConfig:
     enable_kv_shedding: bool = True
     rho_shed: float = 0.92
     b_shed: float = 0.25
+    shed_criterion: str = "min_risk"
+    shed_on_projected_oom: bool = False
+    # Live controller threshold + Pollaczek-Khinchine footprint-weighted risk allocation
+    live_threshold: bool = False
+    tail_alpha_pk: float = 0.0
+    tail_alpha_cong: float = 0.0
     # Online non-stationary risk predictor
     predictor_mode: str = "ewma"         # 'ewma' | 'continual' | 'freeze'
     forget_gamma: float = 0.995
@@ -96,6 +102,11 @@ def make_conparex(
     enable_kv_shedding: bool = True,
     rho_shed: float = 0.92,
     b_shed: float = 0.25,
+    shed_criterion: str = "min_risk",
+    shed_on_projected_oom: bool = False,
+    live_threshold: bool = False,
+    tail_alpha_pk: float = 0.0,
+    tail_alpha_cong: float = 0.0,
     predictor_mode: str = "ewma",
     forget_gamma: float = 0.995,
 ) -> LyapunovParexPolicy:
@@ -112,6 +123,10 @@ def make_conparex(
         raise ValueError("require s_min <= b0_cal_cap <= 1.0")
     if max_log_step is not None and max_log_step < 0.0:
         raise ValueError("max_log_step must be nonnegative or None")
+    if tail_alpha_pk < 0.0 or tail_alpha_cong < 0.0:
+        raise ValueError("tail footprint multipliers must be nonnegative")
+    if shed_criterion not in ("min_risk", "risk_density"):
+        raise ValueError(f"unknown shed_criterion: {shed_criterion}")
     if name is None:
         tags = []
         if not enable_kv_shedding:
@@ -127,6 +142,14 @@ def make_conparex(
         gain = eta / s_scale
         if abs(gain - 1.0) > 1e-6:
             tags.append(f"g={gain:g}")
+        if live_threshold:
+            tags.append("live")
+        if tail_alpha_pk > 0.0:
+            tags.append(f"pk={tail_alpha_pk:g}")
+        if tail_alpha_cong > 0.0:
+            tags.append(f"cong={tail_alpha_cong:g}")
+        if shed_criterion != "min_risk":
+            tags.append(shed_criterion)
         name = "ConPAREX" if not tags else f"ConPAREX({','.join(tags)})"
 
     pol = make_simple_load_parex(
@@ -141,6 +164,11 @@ def make_conparex(
         enable_kv_shedding=enable_kv_shedding,
         rho_shed=rho_shed,
         b_shed=b_shed,
+        shed_criterion=shed_criterion,
+        shed_on_projected_oom=shed_on_projected_oom,
+        live_threshold=live_threshold,
+        tail_alpha_pk=tail_alpha_pk,
+        tail_alpha_cong=tail_alpha_cong,
         predictor_mode=predictor_mode,
         forget_gamma=forget_gamma,
         controller_kind=controller_kind,

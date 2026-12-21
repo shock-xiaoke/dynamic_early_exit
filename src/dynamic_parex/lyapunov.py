@@ -304,21 +304,34 @@ def select_risk_safe_kv_shed(
     controller_above_safety: bool,
     b_shed: float,
     b_max: float,
+    criterion: str = "min_risk",
 ) -> Optional[ShedCandidate]:
-    """Select the lowest-risk active request eligible for Theorem-1-preserving graceful KV exit.
+    """Select the optimal active request eligible for Theorem-1-preserving graceful KV exit.
 
     If `controller_above_safety` is True (L >= log s_min), any candidate with
     score <= min(b_shed, b_max) is safe to shed while preserving the Theorem 1 invariant barrier.
     If `controller_above_safety` is False (L < log s_min), ONLY candidates with
     score <= controller_b may be shed (preventing any downward push on L below the barrier).
 
-    Among eligible candidates, picks the minimum risk-per-freed-KV score (tie-breaking by
-    lowest disagreement score, then largest KV footprint freed).
+    Selection criteria:
+      * ``"min_risk"`` (legacy v1): smallest disagreement score, tie-breaking by largest KV freed.
+      * ``"risk_density"`` (v2): minimum risk per freed KV token ``p / max(512, kv_tokens_held)``,
+        tie-breaking by lowest disagreement score then largest KV footprint freed.
     """
     cap = min(float(b_shed), float(b_max)) if controller_above_safety else float(controller_b)
     eligible = [c for c in candidates if math.isfinite(c.latest_valid_score) and c.latest_valid_score <= cap]
     if not eligible:
         return None
-    # Prioritize smallest predicted disagreement score; break near-ties by larger KV freed
-    eligible.sort(key=lambda c: (round(c.latest_valid_score, 4), -c.kv_tokens_held))
+    if criterion == "risk_density":
+        eligible.sort(
+            key=lambda c: (
+                c.latest_valid_score / max(512.0, float(c.kv_tokens_held)),
+                c.latest_valid_score,
+                -c.kv_tokens_held,
+            )
+        )
+    elif criterion == "min_risk":
+        eligible.sort(key=lambda c: (round(c.latest_valid_score, 4), -c.kv_tokens_held))
+    else:
+        raise ValueError(f"unknown KV shed selection criterion: {criterion}")
     return eligible[0]

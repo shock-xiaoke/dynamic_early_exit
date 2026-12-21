@@ -106,6 +106,7 @@ class ServingPolicy:
         self,
         active_sessions: Iterable[Tuple[PolicySession, int]],
         sys_state: SystemState,
+        required_kv_tokens: int = 0,
     ) -> Optional[Tuple[int, int, float]]:
         """Optionally pick (request_id, checkpoint_index, score) to gracefully exit under KV saturation."""
         return None
@@ -351,6 +352,14 @@ class _ParexSession(PolicySession):
         s_star_dispatch: float,
         Q_eff: float,
         M_eff: float,
+        *,
+        ctrl: Optional[object] = None,
+        scheduler: Optional[object] = None,
+        s_min: float = 0.01,
+        b_max: float = 0.5,
+        live_threshold: bool = False,
+        tail_alpha_pk: float = 0.0,
+        tail_alpha_cong: float = 0.0,
     ):
         super().__init__(request_id, info, checker)
         self.pred_snap = pred_snap
@@ -360,6 +369,49 @@ class _ParexSession(PolicySession):
         self.s_star_dispatch = float(s_star_dispatch)
         self.Q_eff_dispatch = float(Q_eff)
         self.M_eff_dispatch = float(M_eff)
+        self._ctrl = ctrl
+        self._scheduler = scheduler
+        self._s_min = float(s_min)
+        self._b_max = float(b_max)
+        self._live_threshold = bool(live_threshold)
+        self._tail_alpha_pk = float(tail_alpha_pk)
+        self._tail_alpha_cong = float(tail_alpha_cong)
+
+    def _effective_threshold(self, cp: Checkpoint, sys_state: SystemState) -> float:
+        if not self._live_threshold or self._ctrl is None:
+            return self.b_dispatch
+        b_ctrl = float(self._ctrl.b)
+        if not self._ctrl.above_safety_line():
+            # Strictly below safety line (L < log s_min): no multiplier permitted so q <= e^L < s_min <= s*_t,
+            # preserving Theorem 1's exact invariant lower barrier with zero extra slack.
+            return b_ctrl
+        if self._tail_alpha_pk <= 0.0 and self._tail_alpha_cong <= 0.0:
+            return min(self._b_max, b_ctrl)
+
+        # Smooth safety-line ramp over [s_min, 1.5 * s_min] eliminates any discontinuity at L = log(s_min)
+        L_ctrl = math.log(max(1e-12, b_ctrl))
+        L_safe = math.log(max(1e-12, self._s_min))
+        lam_safe = min(1.0, max(0.0, (L_ctrl - L_safe) / math.log(1.5)))
+
+        # Dimensionless KV footprint ratio relative to fair per-slot KV share M_KV / C_max
+        m_slot = max(512.0, float(sys_state.kv_capacity_tokens) / max(1.0, float(sys_state.max_batch_size)))
+        phi_kv = float(self.info.prompt_tokens + cp.tokens) / m_slot
+
+        # Live physical congestion pressure u(t) in [0, 1]
+        u_sys = 0.0
+        if self._tail_alpha_cong > 0.0 and isinstance(self._scheduler, SimpleLoadRuleScheduler):
+            sc = self._scheduler.cfg
+            u_q = min(1.0, max(0.0, (float(sys_state.waiting_count) - sc.wait_low) / max(1e-6, sc.wait_high - sc.wait_low)))
+            u_m = min(1.0, max(0.0, (float(sys_state.kv_utilization) - sc.kv_low) / max(1e-6, sc.kv_high - sc.kv_low)))
+            u_sys = max(u_q, u_m)
+        elif self._tail_alpha_cong > 0.0:
+            u_q = min(1.0, max(0.0, (float(sys_state.waiting_count) - 1.0) / 15.0))
+            u_m = min(1.0, max(0.0, (float(sys_state.kv_utilization) - 0.72) / 0.20))
+            u_sys = max(u_q, u_m)
+
+        w_raw = 1.0 + self._tail_alpha_pk * max(0.0, phi_kv - 1.0) + self._tail_alpha_cong * u_sys * phi_kv
+        w_safe = 1.0 + lam_safe * (w_raw - 1.0)
+        return min(self._b_max, b_ctrl * w_safe)
 
     def observe(self, cp: Checkpoint, sys_state: SystemState) -> Decision:
         if self.done:
@@ -377,12 +429,13 @@ class _ParexSession(PolicySession):
         self.scores.append(p)
         self.last_valid_score = p
         self.last_valid_index = cp.index
-        if p <= self.b_dispatch:
+        b_eff = self._effective_threshold(cp, sys_state)
+        if p <= b_eff:
             self.done = True
             self.exit_score = p
             self.exit_reason = "parex_exit"
-            return Decision(True, p, self.b_dispatch, "parex_exit")
-        return Decision(False, p, self.b_dispatch, "continue")
+            return Decision(True, p, b_eff, "parex_exit")
+        return Decision(False, p, b_eff, "continue")
 
 
 @dataclass
@@ -408,6 +461,12 @@ class ParexRuntimeConfig:
     enable_kv_shedding: Optional[bool] = None   # None -> inherit lyapunov.enable_kv_shedding when lyapunov, else False
     rho_shed: float = 0.92
     b_shed: float = 0.25
+    shed_criterion: str = "min_risk"            # 'min_risk' (v1) | 'risk_density' (v2)
+    shed_on_projected_oom: bool = False         # True: trigger shedding when current + required KV >= rho_shed
+    # ConPAREX v2: Live controller threshold + Pollaczek-Khinchine footprint-weighted risk allocation
+    live_threshold: bool = False
+    tail_alpha_pk: float = 0.0
+    tail_alpha_cong: float = 0.0
     # Sub-configs
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
     lyapunov: LyapunovConfig = field(default_factory=LyapunovConfig)
@@ -528,16 +587,28 @@ class LyapunovParexPolicy(ServingPolicy):
             s_star_dispatch=s_t,
             Q_eff=q_eff,
             M_eff=m_eff,
+            ctrl=self.ctrl,
+            scheduler=self.scheduler,
+            s_min=getattr(self.ctrl, "s_min", self.cfg.static_s_star),
+            b_max=self.cfg.b_max,
+            live_threshold=self.cfg.live_threshold,
+            tail_alpha_pk=self.cfg.tail_alpha_pk,
+            tail_alpha_cong=self.cfg.tail_alpha_cong,
         )
 
     def try_kv_shed(
         self,
         active_sessions: Iterable[Tuple[PolicySession, int]],
         sys_state: SystemState,
+        required_kv_tokens: int = 0,
     ) -> Optional[Tuple[int, int, float]]:
         if not self.supports_kv_shedding:
             return None
-        if sys_state.kv_utilization < self._rho_shed:
+        if self.cfg.shed_on_projected_oom and required_kv_tokens > 0:
+            eff_util = float(sys_state.kv_used_tokens + int(required_kv_tokens)) / max(1.0, float(sys_state.kv_capacity_tokens))
+        else:
+            eff_util = sys_state.kv_utilization
+        if eff_util < self._rho_shed:
             return None
         candidates: List[ShedCandidate] = []
         for sess, kv_held in active_sessions:
@@ -561,6 +632,7 @@ class LyapunovParexPolicy(ServingPolicy):
             controller_above_safety=self.ctrl.above_safety_line(),
             b_shed=self._b_shed,
             b_max=self.cfg.b_max,
+            criterion=self.cfg.shed_criterion,
         )
         if chosen is None:
             return None
@@ -629,7 +701,7 @@ class LyapunovParexPolicy(ServingPolicy):
                 commit=False,
             )
             self._last_snap = lyap_now
-            s_star_update = session.s_star_dispatch
+            s_star_update = lyap_now.s_star if self.cfg.live_threshold else session.s_star_dispatch
         else:
             s_star_update = self.cfg.static_s_star
 
@@ -732,6 +804,11 @@ def make_simple_load_parex(
     b_max: float = 0.5,
     self_calibrate_b0: bool = False,
     b0_cal_cap: float = 0.25,
+    live_threshold: bool = False,
+    tail_alpha_pk: float = 0.0,
+    tail_alpha_cong: float = 0.0,
+    shed_criterion: str = "min_risk",
+    shed_on_projected_oom: bool = False,
 ) -> LyapunovParexPolicy:
     shed_tag = "+Shed" if enable_kv_shedding else ""
     label = name or f"SimpleLoad-PAREX{shed_tag}"
@@ -749,6 +826,11 @@ def make_simple_load_parex(
             enable_kv_shedding=enable_kv_shedding,
             rho_shed=rho_shed,
             b_shed=b_shed,
+            shed_criterion=shed_criterion,
+            shed_on_projected_oom=shed_on_projected_oom,
+            live_threshold=live_threshold,
+            tail_alpha_pk=tail_alpha_pk,
+            tail_alpha_cong=tail_alpha_cong,
             predictor=PredictorConfig(
                 mode=predictor_mode,
                 freeze_after=200 if predictor_mode == "freeze" else None,

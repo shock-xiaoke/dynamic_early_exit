@@ -367,6 +367,7 @@ class EdgeGPUSimulator:
                     shed_choice = policy.try_kv_shed(
                         [(j.session, j.kv_tokens_held) for j in active if j is not protect_job],
                         sys_state,
+                        required_kv_tokens=required_extra,
                     )
                     if shed_choice is not None:
                         rid, ckpt_idx, score = shed_choice
@@ -426,6 +427,7 @@ class EdgeGPUSimulator:
                             shed_choice = policy.try_kv_shed(
                                 [(j.session, j.kv_tokens_held) for j in active],
                                 sys_state,
+                                required_kv_tokens=need_kv,
                             )
                             if shed_choice is not None:
                                 rid, ckpt_idx, score = shed_choice
@@ -482,6 +484,7 @@ class EdgeGPUSimulator:
                         shed_choice = policy.try_kv_shed(
                             [(j.session, j.kv_tokens_held) for j in active],
                             sys_state,
+                            required_kv_tokens=init_kv,
                         )
                         if shed_choice is not None:
                             rid, ckpt_idx, score = shed_choice
