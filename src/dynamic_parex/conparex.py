@@ -13,11 +13,17 @@ Architecture (4 tightly coupled components):
          u_M = clip((rho_kv - kv_lo) / (kv_hi - kv_lo), 0, 1)
          s*_t = s_min + (s_max - s_min) * max(u_Q, u_M)
      with log-step smoothness guard |log(s*_t / s*_{t-1})| <= max_log_step (bounding P_H).
-  3. Concurrency-Safe Stabilized Log-Threshold Controller (`DynamicLogThresholdController`):
-     L_{t+1} = min(log b_max, L_t + (eta / s_scale) * (s*_t - q_t)), with stabilized concurrent
-     effective gain g = eta / s_scale = 1.0 (default eta=0.05, s_scale=0.05), reducing
-     delayed-feedback oscillation; under the fixed-step theorem assumptions it satisfies the exact finite-stream Theorem 1 bound:
-         (1/N) sum q_t <= (1/N) sum s*_t + C_max * (b_max - s_min) / N.
+  3. Concurrency-Safe Stabilized Log-Threshold Controller with Self-Calibrated Warm-Start
+     (`DynamicLogThresholdController` + `calibrate_initial_threshold`):
+     At the exact instant the predictor gate opens after m warmup trajectories, ConPAREX solves
+     the provably monotone Laplace-smoothed calibration equation
+         Q_cons(b) = (sum_{i=1}^m q_i(b) + b) / (m + 1) <= s_min
+     to set b0 in [s_min, min(b_max, b0_cal_cap, (m+1)*s_min)] without gold labels, eliminating
+     log-space cold-start ramp lag before applying:
+         L_{t+1} = min(log b_max, L_t + (eta / s_scale) * (s*_t - q_t)),
+     with stabilized concurrent effective gain g = eta / s_scale = 1.0 (default eta=0.05, s_scale=0.05).
+     Under the fixed-step theorem assumptions it satisfies the exact finite-stream Theorem 1 bound:
+         (1/N) sum q_t <= (1/N) sum s*_t + [(s0 / eta) * ln(b0 / s_min) + C_max * (b_max - s_min)] / N.
   4. Coupled Risk-Safe Graceful KV Reclamation (`select_risk_safe_kv_shed`):
      When KV occupancy >= rho_shed (default 0.92), gracefully early-exits the lowest-risk eligible
      active request while obeying the Theorem-1 safety line (p <= min(b_shed, b_max) when
@@ -60,6 +66,8 @@ class ConParexConfig:
     eta: float = 0.05
     s_scale: float = 0.05
     b_max: float = 0.50
+    self_calibrate_b0: bool = True
+    b0_cal_cap: float = 0.25
     # Coupled Risk-Safe Graceful KV Reclamation
     enable_kv_shedding: bool = True
     rho_shed: float = 0.92
@@ -83,6 +91,8 @@ def make_conparex(
     eta: float = 0.05,
     s_scale: float = 0.05,
     b_max: float = 0.50,
+    self_calibrate_b0: bool = True,
+    b0_cal_cap: float = 0.25,
     enable_kv_shedding: bool = True,
     rho_shed: float = 0.92,
     b_shed: float = 0.25,
@@ -98,12 +108,16 @@ def make_conparex(
         raise ValueError("invalid queue/KV pressure mapping endpoints")
     if not (0.0 < rho_shed <= 1.0 and 0.0 <= b_shed <= 1.0 and 0.0 < forget_gamma <= 1.0):
         raise ValueError("invalid reclamation or forgetting parameters")
+    if not (s_min <= b0_cal_cap <= 1.0):
+        raise ValueError("require s_min <= b0_cal_cap <= 1.0")
     if max_log_step is not None and max_log_step < 0.0:
         raise ValueError("max_log_step must be nonnegative or None")
     if name is None:
         tags = []
         if not enable_kv_shedding:
             tags.append("no-shed")
+        if not self_calibrate_b0:
+            tags.append("cold-b0")
         if predictor_mode != "ewma":
             tags.append(predictor_mode)
         if controller_kind != "active":
@@ -131,6 +145,8 @@ def make_conparex(
         forget_gamma=forget_gamma,
         controller_kind=controller_kind,
         b_max=b_max,
+        self_calibrate_b0=self_calibrate_b0,
+        b0_cal_cap=b0_cal_cap,
         name=name,
     )
     if pol.scheduler is not None:

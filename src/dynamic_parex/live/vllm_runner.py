@@ -692,6 +692,8 @@ def _build_live_policy(
         )
     if kind == "conparex_no_shed":
         return make_conparex(enable_kv_shedding=False, name="ConPAREX(no-shed)")
+    if kind == "conparex_cold_b0":
+        return make_conparex(enable_kv_shedding=True, self_calibrate_b0=False, rho_shed=kv_shed_watermark, name="ConPAREX(cold-b0)")
     if kind == "conparex":
         return make_conparex(enable_kv_shedding=True, rho_shed=kv_shed_watermark, name="ConPAREX")
     if kind == "lyapunov_parex":
@@ -715,6 +717,7 @@ LIVE_POLICY_CHOICES = [
     "static_parex_04",
     "static_parex_04_shed",
     "conparex_no_shed",
+    "conparex_cold_b0",
     "conparex",
     "lyapunov_parex",
 ]
@@ -817,6 +820,7 @@ def main(argv=None) -> int:
         early_exit_rate=float(df["early"].mean()),
         shed_exits=int(df["shed_exit"].sum()),
         mean_s_star_dispatch=float(df["s_star_dispatch"].mean()) if df["s_star_dispatch"].notna().any() else float("nan"),
+        b0_calibrated=getattr(pol, "b0_calibrated", None),
         mean_q_feedback=float(df["q_feedback"].mean()),
         total_reasoning_tokens=tot_reason,
         total_readout_tokens=tot_readout,

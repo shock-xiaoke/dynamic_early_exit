@@ -28,7 +28,63 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
+
+import numpy as np
+
+
+def calibrate_initial_threshold(
+    trajectory_scores: Sequence[Sequence[float]],
+    s_target: float,
+    s_min: float,
+    b_max: float,
+    b_cap: float = 0.25,
+) -> float:
+    """Laplace-smoothed self-calibrated initial threshold b0 at predictor gate opening.
+
+    Solves for the unique root of the strictly increasing finite-sample upper bound:
+        Q_cons(b) = (sum_{i=1}^m q_i(b) + b) / (m + 1) <= s_target,
+    where q_i(b) is the first-hit score <= b along warmup trajectory i (or 0 if no
+    checkpoint falls below b).
+
+    Key mathematical properties (Lemma 1):
+      * q_i(b) is provably monotone non-decreasing in b for every trajectory i;
+      * Q_cons(b) is strictly increasing with Q_cons(s_min) <= s_min, guaranteeing
+        s_min <= b0_cal <= min(b_max, b_cap, (m + 1) * s_target);
+      * Uses strictly observable warmup features (zero gold labels) and preserves
+        Theorem 1's exact telescoping identity and O(1/T) finite-stream bound.
+    """
+    if not (0.0 < s_min <= b_max <= 1.0) or s_target <= 0.0:
+        raise ValueError(f"invalid calibration bounds: s_target={s_target}, s_min={s_min}, b_max={b_max}")
+    m = len(trajectory_scores)
+    if m == 0:
+        return float(s_min)
+    upper = min(float(b_max), float(b_cap), float(m + 1) * float(s_target))
+    if upper <= s_min:
+        return float(s_min)
+
+    score_arrays = [np.asarray(seq, dtype=float) for seq in trajectory_scores]
+
+    def q_cons(b: float) -> float:
+        tot = float(b)
+        for arr in score_arrays:
+            if arr.size == 0:
+                continue
+            hits = np.flatnonzero(arr <= b)
+            if hits.size > 0:
+                tot += float(arr[hits[0]])
+        return tot / float(m + 1)
+
+    lo, hi = float(s_min), upper
+    if q_cons(hi) <= s_target:
+        return hi
+    for _ in range(44):
+        mid = 0.5 * (lo + hi)
+        if q_cons(mid) <= s_target:
+            lo = mid
+        else:
+            hi = mid
+    return max(float(s_min), min(upper, lo))
 
 
 @dataclass(frozen=True)
@@ -91,6 +147,14 @@ class DynamicLogThresholdController:
     def above_safety_line(self) -> bool:
         """True iff L >= log(s_min); risk-safe KV shedding may exceed b only when True."""
         return self.L >= self.L_safe - 1e-15
+
+    def set_initial_threshold(self, b0_cal: float) -> None:
+        """Set calibrated initial threshold prior to the first gated controller update."""
+        if self.n_updates != 0:
+            raise RuntimeError("cannot re-initialize threshold after gated updates have started")
+        b_clamped = min(max(float(b0_cal), self.s_min), self.b_max)
+        self.L = math.log(b_clamped)
+        self.min_L = self.L
 
     def update(self, q: float, s_star_t: float, active_concurrency: int = 1) -> bool:
         """Apply one completion feedback update with target s*_t and realized score q."""

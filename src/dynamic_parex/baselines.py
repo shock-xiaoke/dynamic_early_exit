@@ -19,6 +19,7 @@ from .controller import (
     DynamicLogThresholdController,
     FixedThresholdController,
     Theorem1Audit,
+    calibrate_initial_threshold,
 )
 from .features import AnswerChecker, RequestHistory
 from .lyapunov import (
@@ -399,6 +400,8 @@ class ParexRuntimeConfig:
     b_max: float = 0.5
     s_scale: Optional[float] = None      # default: 0.05 for dynamic (gain eta/s0=1.0), static_s_star for static
     b0: Optional[float] = None
+    self_calibrate_b0: bool = False
+    b0_cal_cap: float = 0.25
     dec_gamma: float = 0.75
     dec_n0: float = 100.0
     # Decoupled Risk-Safe Graceful KV Shedding (works independently on static, simple_load, and lyapunov!)
@@ -492,6 +495,8 @@ class LyapunovParexPolicy(ServingPolicy):
 
         self._last_snap: Optional[LyapunovStateSnapshot] = None
         self.kv_shed_count: int = 0
+        self._b0_calibrated_done: bool = False
+        self.b0_calibrated: Optional[float] = None
 
     def start_request(
         self,
@@ -577,7 +582,34 @@ class LyapunovParexPolicy(ServingPolicy):
         q_val = float(session.exit_score) if (early and session.exit_score is not None) else 0.0
 
         # 1. Update online risk predictor (labels & visited states)
+        was_gate_open = self.predictor.gate_open()
         fit_done, diag = self.predictor.observe_completion(session.hist, delivered_index)
+
+        # Native ConPAREX self-calibrated threshold warm-start at exact gate opening
+        # (strictly causal, zero gold labels, runs before any gated update so Theorem 1 stays exact)
+        if (
+            self.cfg.self_calibrate_b0
+            and (not self._b0_calibrated_done)
+            and (not was_gate_open)
+            and self.predictor.gate_open()
+            and isinstance(self.ctrl, DynamicLogThresholdController)
+            and self.ctrl.n_updates == 0
+        ):
+            snap_init = self.predictor.snapshot()
+            traj_scores = [
+                [OnlineRiskPredictor.score_row(snap_init, row) for row in raw_X]
+                for raw_X in self.predictor.store.obs
+            ]
+            b0_cal = calibrate_initial_threshold(
+                trajectory_scores=traj_scores,
+                s_target=self.ctrl.s_min,
+                s_min=self.ctrl.s_min,
+                b_max=self.ctrl.b_max,
+                b_cap=self.cfg.b0_cal_cap,
+            )
+            self.ctrl.set_initial_threshold(b0_cal)
+            self.b0_calibrated = b0_cal
+            self._b0_calibrated_done = True
 
         # 2. Update outer Lyapunov virtual queues & online elasticity
         if self.dynamic and self.scheduler is not None:
@@ -698,6 +730,8 @@ def make_simple_load_parex(
     controller_kind: str = "active",
     name: Optional[str] = None,
     b_max: float = 0.5,
+    self_calibrate_b0: bool = False,
+    b0_cal_cap: float = 0.25,
 ) -> LyapunovParexPolicy:
     shed_tag = "+Shed" if enable_kv_shedding else ""
     label = name or f"SimpleLoad-PAREX{shed_tag}"
@@ -710,6 +744,8 @@ def make_simple_load_parex(
             eta=eta,
             s_scale=s_scale,
             b_max=b_max,
+            self_calibrate_b0=self_calibrate_b0,
+            b0_cal_cap=b0_cal_cap,
             enable_kv_shedding=enable_kv_shedding,
             rho_shed=rho_shed,
             b_shed=b_shed,

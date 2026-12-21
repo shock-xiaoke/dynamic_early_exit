@@ -22,8 +22,13 @@ def test_conparex_factory_and_oscillation_diagnostics():
     pol = make_conparex()
     assert pol.name == "ConPAREX"
     assert pol.supports_kv_shedding is True
+    assert pol.cfg.self_calibrate_b0 is True
     assert pol.scheduler_kind == "simple_load"
     assert abs((pol.ctrl.eta / pol.ctrl.s_scale) - 1.0) < 1e-12
+
+    pol_cold = make_conparex(self_calibrate_b0=False)
+    assert pol_cold.name == "ConPAREX(cold-b0)"
+    assert pol_cold.cfg.self_calibrate_b0 is False
 
     pol_ns = make_conparex(enable_kv_shedding=False)
     assert pol_ns.name == "ConPAREX(no-shed)"
@@ -43,6 +48,8 @@ def test_conparex_factory_and_oscillation_diagnostics():
     wl = build_bursty_wave_workload(cell, base_capacity_rps=cap * 1.15, order_seed=0, max_requests=120)
 
     res = EdgeGPUSimulator(cell.trajectories, hw, measure_policy_cpu=True).run(pol, wl)
+    assert pol.b0_calibrated is not None
+    assert 0.01 <= pol.b0_calibrated <= 0.25
     assert res.summary["gpu_conservation_err_s"] < 1e-10
     assert res.summary["timing_conservation_err_s"] < 1e-10
     assert res.theorem1_audit["bound_satisfied"] is True

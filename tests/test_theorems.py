@@ -6,7 +6,11 @@ import math
 import numpy as np
 import pytest
 
-from dynamic_parex.controller import DecreasingStepDynamicController, DynamicLogThresholdController
+from dynamic_parex.controller import (
+    DecreasingStepDynamicController,
+    DynamicLogThresholdController,
+    calibrate_initial_threshold,
+)
 from dynamic_parex.lyapunov import LyapunovConfig, LyapunovQueueScheduler
 
 
@@ -106,3 +110,43 @@ def test_theorem3_lyapunov_monotonicity_in_queue_kv_and_V():
     assert high.s_star > 0.05
     back = sched.compute_s_star(0, 1, 16, 0.15, estimated_backlog_s=1.0)
     assert back.s_star == pytest.approx(0.01)
+
+
+def test_lemma1_self_calibrated_b0_monotonicity_and_bounds():
+    """Verify Lemma 1: q_i(b) is monotone, Q_cons(b) yields s_min <= b0_cal <= min(b_max, b_cap, (m+1)*s_min),
+    and Theorem 1 telescoping + finite-stream bound remain exact after set_initial_threshold."""
+    rng = np.random.default_rng(123)
+    trajs = [rng.uniform(0.005, 0.45, size=int(rng.integers(2, 10))).tolist() for _ in range(15)]
+
+    # Verify monotonicity of q_i(b) across every trajectory
+    grid = np.linspace(0.001, 0.5, 100)
+    for tr in trajs:
+        arr = np.asarray(tr, dtype=float)
+        q_vals = [float(arr[np.flatnonzero(arr <= b)[0]]) if np.any(arr <= b) else 0.0 for b in grid]
+        assert all(q_vals[k] <= q_vals[k + 1] + 1e-15 for k in range(len(q_vals) - 1))
+
+    # Laplace-smoothed finite-sample upper bound when all scores are high (zero hits)
+    high_trajs = [[0.9, 0.85, 0.8] for _ in range(10)]
+    b0_hi = calibrate_initial_threshold(high_trajs, s_target=0.01, s_min=0.01, b_max=0.5, b_cap=0.25)
+    assert b0_hi == pytest.approx(0.11, rel=1e-6)  # bounded strictly by (m + 1) * s_target = 11 * 0.01
+
+    # Realistic calibration lands strictly between s_min and upper bound and satisfies Q_cons(b0) <= s_target
+    b0_cal = calibrate_initial_threshold(trajs, s_target=0.01, s_min=0.01, b_max=0.5, b_cap=0.25)
+    assert 0.01 <= b0_cal <= min(0.25, 16 * 0.01)
+    tot = b0_cal + sum(float(np.asarray(t)[np.flatnonzero(np.asarray(t) <= b0_cal)[0]]) for t in trajs if np.any(np.asarray(t) <= b0_cal))
+    assert tot / (len(trajs) + 1) <= 0.01 + 1e-9
+
+    # Controller accepts set_initial_threshold only before updates, and preserves Theorem 1 exactly
+    ctrl = DynamicLogThresholdController(s_min=0.01, s_max=0.10, s_scale=0.05, eta=0.05, b_max=0.5)
+    ctrl.set_initial_threshold(b0_cal)
+    assert ctrl.b == pytest.approx(b0_cal)
+    for t in range(150):
+        s_t = 0.01 if t % 30 < 15 else 0.08
+        q_t = min(ctrl.b, float(rng.uniform(0.0, ctrl.b))) if rng.random() < 0.4 else 0.0
+        ctrl.update(q=q_t, s_star_t=s_t, active_concurrency=8)
+    aud = ctrl.audit_theorem1(c_max=8)
+    assert aud.bound_satisfied is True
+    assert aud.barrier_satisfied is True
+    assert abs(aud.identity_residual) < 1e-12
+    with pytest.raises(RuntimeError):
+        ctrl.set_initial_threshold(0.05)
