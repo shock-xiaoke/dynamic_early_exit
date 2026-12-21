@@ -259,6 +259,7 @@ class LiveConcurrentHarness:
         same_fn: Optional[Callable[[Optional[str], Optional[str]], bool]] = None,
         max_answer_tokens: int = 64,
         trace_interval_s: float = 0.25,
+        kv_capacity_tokens: int = 46080,
     ):
         self.client = client
         self.policy = policy
@@ -268,6 +269,7 @@ class LiveConcurrentHarness:
         self.same_fn = same_fn
         self.max_answer_tokens = int(max_answer_tokens)
         self.trace_interval_s = float(trace_interval_s)
+        self.kv_capacity_tokens = max(1024, int(kv_capacity_tokens))
 
         self._lock = threading.Lock()
         self._active_sessions: Dict[int, Tuple[object, int, threading.Event]] = {}
@@ -326,14 +328,14 @@ class LiveConcurrentHarness:
         # HTTP polling runs outside the policy mutex; workers read a snapshot.
         met = self._metrics_cache
         kv_u = float(met["kv_util"])
-        # Represent KV utilization in normalized 10000-unit capacity for live mode
+        kv_cap = int(self.kv_capacity_tokens)
         st = SystemState(
             now_s=now_s,
             waiting_count=self._waiting_count,
             active_count=len(self._active_sessions),
             max_batch_size=self.max_concurrency,
-            kv_used_tokens=int(round(kv_u * 10000.0)),
-            kv_capacity_tokens=10000,
+            kv_used_tokens=int(round(kv_u * float(kv_cap))),
+            kv_capacity_tokens=kv_cap,
         )
         return st, float(met["preemptions"])
 
@@ -682,13 +684,38 @@ def _build_live_policy(
         return make_static_parex(0.02, mode="ewma", s_scale=0.05, enable_kv_shedding=False, name="Static-EWMA(s*=0.02)")
     if kind == "static_parex_shed":
         return make_static_parex(
-            0.02, mode="ewma", s_scale=0.05, enable_kv_shedding=True, rho_shed=kv_shed_watermark, name="Static-EWMA(s*=0.02)+Shed"
+            0.02,
+            mode="ewma",
+            s_scale=0.05,
+            enable_kv_shedding=True,
+            rho_shed=kv_shed_watermark,
+            shed_criterion="risk_density",
+            shed_on_projected_oom=True,
+            name="Static-EWMA(s*=0.02)+Shed",
         )
     if kind == "static_parex_04":
         return make_static_parex(0.04, mode="ewma", s_scale=0.05, enable_kv_shedding=False, name="Static-EWMA(s*=0.04)")
     if kind == "static_parex_04_shed":
         return make_static_parex(
-            0.04, mode="ewma", s_scale=0.05, enable_kv_shedding=True, rho_shed=kv_shed_watermark, name="Static-EWMA(s*=0.04)+Shed"
+            0.04,
+            mode="ewma",
+            s_scale=0.05,
+            enable_kv_shedding=True,
+            rho_shed=kv_shed_watermark,
+            shed_criterion="risk_density",
+            shed_on_projected_oom=True,
+            name="Static-EWMA(s*=0.04)+Shed",
+        )
+    if kind == "conparex_uniform":
+        return make_conparex(
+            enable_kv_shedding=True,
+            rho_shed=kv_shed_watermark,
+            live_threshold=False,
+            tail_alpha_pk=0.0,
+            tail_alpha_cong=0.0,
+            shed_criterion="min_risk",
+            shed_on_projected_oom=False,
+            name="ConPAREX(uniform)",
         )
     if kind == "conparex_no_shed":
         return make_conparex(enable_kv_shedding=False, name="ConPAREX(no-shed)")
@@ -703,6 +730,8 @@ def _build_live_policy(
             s_scale=0.05,
             enable_kv_shedding=True,
             rho_shed=kv_shed_watermark,
+            shed_criterion="risk_density",
+            shed_on_projected_oom=True,
             name=f"Lyapunov-PAREX(V={V:g})+Shed",
         )
     raise ValueError(f"unknown live policy: {kind}")
@@ -716,6 +745,7 @@ LIVE_POLICY_CHOICES = [
     "static_parex_shed",
     "static_parex_04",
     "static_parex_04_shed",
+    "conparex_uniform",
     "conparex_no_shed",
     "conparex_cold_b0",
     "conparex",
@@ -738,6 +768,7 @@ def main(argv=None) -> int:
     ap.add_argument("--grid-every", type=int, default=512)
     ap.add_argument("--max-answer-tokens", type=int, default=64)
     ap.add_argument("--kv-shed-watermark", type=float, default=0.92)
+    ap.add_argument("--kv-capacity-tokens", type=int, default=46080, help="Physical GPU KV pool capacity in tokens (for footprint ratio)")
     ap.add_argument("--request-timeout-s", type=float, default=3600.0, help="Per-HTTP completion timeout in seconds")
     ap.add_argument("--slo-s", type=float, default=45.0)
     ap.add_argument("--V", type=float, default=5.0)
@@ -789,6 +820,7 @@ def main(argv=None) -> int:
         grid_every=a.grid_every,
         slo_e2e_s=a.slo_s,
         max_answer_tokens=a.max_answer_tokens,
+        kv_capacity_tokens=a.kv_capacity_tokens,
     )
     recs = harness.run_stream(items, arr_times, regimes=regimes)
 

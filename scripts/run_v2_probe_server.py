@@ -46,11 +46,29 @@ def build_v2_candidates() -> List[Tuple[str, str, Callable[[], ServingPolicy]]]:
         cands.append(("laser_sweep", l_name, lambda n=l_name, kw=dict(l_kw): ConcurrentLaserPolicy(LaserConfig(**kw), name=n)))
 
     cands.extend([
-        ("conparex_v1", "ConPAREX_v1", lambda: make_conparex(name="ConPAREX_v1")),
+        (
+            "conparex_v1",
+            "ConPAREX_v1",
+            lambda: make_conparex(
+                name="ConPAREX_v1",
+                live_threshold=False,
+                tail_alpha_pk=0.0,
+                tail_alpha_cong=0.0,
+                shed_criterion="min_risk",
+                shed_on_projected_oom=False,
+            ),
+        ),
         (
             "conparex_v2",
             "v2a_live",
-            lambda: make_conparex(name="v2a_live", live_threshold=True),
+            lambda: make_conparex(
+                name="v2a_live",
+                live_threshold=True,
+                tail_alpha_pk=0.0,
+                tail_alpha_cong=0.0,
+                shed_criterion="min_risk",
+                shed_on_projected_oom=False,
+            ),
         ),
         (
             "conparex_v2",
@@ -58,6 +76,8 @@ def build_v2_candidates() -> List[Tuple[str, str, Callable[[], ServingPolicy]]]:
             lambda: make_conparex(
                 name="v2b_live_rdens",
                 live_threshold=True,
+                tail_alpha_pk=0.0,
+                tail_alpha_cong=0.0,
                 shed_criterion="risk_density",
                 shed_on_projected_oom=True,
             ),

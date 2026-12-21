@@ -211,10 +211,11 @@ def grade_live_directory(
         "static_parex_shed": 4,
         "static_parex_04": 5,
         "static_parex_04_shed": 6,
-        "conparex_cold_b0": 7,
-        "conparex_no_shed": 8,
-        "conparex": 9,
-        "lyapunov_parex": 10,
+        "conparex_uniform": 7,
+        "conparex_cold_b0": 8,
+        "conparex_no_shed": 9,
+        "conparex": 10,
+        "lyapunov_parex": 11,
     }
     df_sum = pd.DataFrame(summary_rows)
     df_sum["_rank"] = df_sum["policy_key"].map(lambda k: order_rank.get(k, 99))

@@ -759,6 +759,8 @@ def make_static_parex(
     enable_kv_shedding: bool = False,
     rho_shed: float = 0.92,
     b_shed: float = 0.25,
+    shed_criterion: str = "min_risk",
+    shed_on_projected_oom: bool = False,
     name: Optional[str] = None,
 ) -> LyapunovParexPolicy:
     shed_tag = "+Shed" if enable_kv_shedding else ""
@@ -775,6 +777,8 @@ def make_static_parex(
             enable_kv_shedding=enable_kv_shedding,
             rho_shed=rho_shed,
             b_shed=b_shed,
+            shed_criterion=shed_criterion,
+            shed_on_projected_oom=shed_on_projected_oom,
             predictor=PredictorConfig(
                 mode=mode,
                 freeze_after=freeze_after if mode == "freeze" else None,
@@ -859,6 +863,8 @@ def make_lyapunov_parex(
     enable_kv_shedding: bool = True,
     rho_shed: float = 0.92,
     b_shed: float = 0.25,
+    shed_criterion: str = "min_risk",
+    shed_on_projected_oom: bool = False,
     predictor_mode: str = "ewma",
     forget_gamma: float = 0.995,
     controller_kind: str = "active",
@@ -877,6 +883,8 @@ def make_lyapunov_parex(
             enable_kv_shedding=enable_kv_shedding,
             rho_shed=rho_shed,
             b_shed=b_shed,
+            shed_criterion=shed_criterion,
+            shed_on_projected_oom=shed_on_projected_oom,
             predictor=PredictorConfig(
                 mode=predictor_mode,
                 freeze_after=200 if predictor_mode == "freeze" else None,

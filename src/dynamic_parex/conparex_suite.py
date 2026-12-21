@@ -497,7 +497,13 @@ def run_c2f_fair_controls(
                 "static_ewma_shed_sweep",
                 float(sv),
                 lambda s=sv: make_static_parex(
-                    s_star=s, mode="ewma", s_scale=0.05, enable_kv_shedding=True, name=f"Static-EWMA(s*={s:g})+Shed"
+                    s_star=s,
+                    mode="ewma",
+                    s_scale=0.05,
+                    enable_kv_shedding=True,
+                    shed_criterion="risk_density",
+                    shed_on_projected_oom=True,
+                    name=f"Static-EWMA(s*={s:g})+Shed",
                 ),
             )
         )
@@ -513,9 +519,33 @@ def run_c2f_fair_controls(
         )
     suite.extend(
         [
+            (
+                "conparex_ablation",
+                float("nan"),
+                lambda: make_conparex(
+                    live_threshold=False,
+                    tail_alpha_pk=0.0,
+                    tail_alpha_cong=0.0,
+                    shed_criterion="min_risk",
+                    shed_on_projected_oom=False,
+                    name="ConPAREX(uniform)",
+                ),
+            ),
             ("conparex_ablation", float("nan"), lambda: make_conparex(enable_kv_shedding=False, name="ConPAREX(no-shed)")),
             ("conparex", float("nan"), lambda: make_conparex(enable_kv_shedding=True, name="ConPAREX")),
-            ("lyapunov_comp", 5.0, lambda: make_lyapunov_parex(V=5.0, slo_e2e_s=slo_s, s_scale=0.05, enable_kv_shedding=True, name="Lyapunov-PAREX(V=5)+Shed")),
+            (
+                "lyapunov_comp",
+                5.0,
+                lambda: make_lyapunov_parex(
+                    V=5.0,
+                    slo_e2e_s=slo_s,
+                    s_scale=0.05,
+                    enable_kv_shedding=True,
+                    shed_criterion="risk_density",
+                    shed_on_projected_oom=True,
+                    name="Lyapunov-PAREX(V=5)+Shed",
+                ),
+            ),
         ]
     )
 
@@ -696,11 +726,11 @@ def run_c3_kv_factorial(
         ("DEER", False, lambda: DeerPolicy(0.95)),
         ("LASER", False, lambda: ConcurrentLaserPolicy(LaserConfig(load_mode="total"), name="LASER")),
         ("Static-EWMA(2%)", False, lambda: make_static_parex(s_star=0.02, mode="ewma", s_scale=0.05, enable_kv_shedding=False, name="Static-EWMA(s*=0.02)")),
-        ("Static-EWMA(2%)", True, lambda: make_static_parex(s_star=0.02, mode="ewma", s_scale=0.05, enable_kv_shedding=True, name="Static-EWMA(s*=0.02)+Shed")),
+        ("Static-EWMA(2%)", True, lambda: make_static_parex(s_star=0.02, mode="ewma", s_scale=0.05, enable_kv_shedding=True, shed_criterion="risk_density", shed_on_projected_oom=True, name="Static-EWMA(s*=0.02)+Shed")),
         ("ConPAREX", False, lambda: make_conparex(enable_kv_shedding=False, name="ConPAREX(no-shed)")),
         ("ConPAREX", True, lambda: make_conparex(enable_kv_shedding=True, name="ConPAREX")),
         ("Lyapunov", False, lambda: make_lyapunov_parex(V=5.0, slo_e2e_s=slo_s, s_scale=0.05, enable_kv_shedding=False, name="Lyapunov-PAREX(V=5)")),
-        ("Lyapunov", True, lambda: make_lyapunov_parex(V=5.0, slo_e2e_s=slo_s, s_scale=0.05, enable_kv_shedding=True, name="Lyapunov-PAREX(V=5)+Shed")),
+        ("Lyapunov", True, lambda: make_lyapunov_parex(V=5.0, slo_e2e_s=slo_s, s_scale=0.05, enable_kv_shedding=True, shed_criterion="risk_density", shed_on_projected_oom=True, name="Lyapunov-PAREX(V=5)+Shed")),
     ]
 
     rows: List[dict] = []

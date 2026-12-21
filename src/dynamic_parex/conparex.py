@@ -1,34 +1,24 @@
-"""ConPAREX: Concurrency-Safe Dynamic Risk-Budgeted Early Exit with Risk-Safe KV Reclamation.
+"""ConPAREX: Congestion-Elastic, Footprint-Weighted Risk Allocation for Edge Reasoning Serving.
 
-Public first-class API for the journal extension of PAREX (`cs-paper-v0.3`).
-
-Architecture (4 tightly coupled components):
+Unified two-level architecture deriving all runtime decisions from a single dual risk-density principle:
   1. Non-Stationary Online Risk Predictor (`OnlineRiskPredictor`, EWMA forgetting + sliding window):
      Causal empirical quartile knots on z = -log10(max(1 - C, 1e-6)), progress u = n/B, uncapped
      persistence r, solved by weighted Newton-Raphson ridge logistic regression in O(1) memory/CPU.
-  2. Physical-State Risk-Budget Allocator Without Cumulative Virtual Queues (`ConParexScheduler`):
-     Maps instantaneous waiting queue depth |W(t)| and KV-cache occupancy rho_kv(t) smoothly to
-     s*_t in [s_min, s_max] without artificial virtual-queue integral lag or elasticity noise:
-         u_Q = clip((|W| - w_lo) / (w_hi - w_lo), 0, 1)
-         u_M = clip((rho_kv - kv_lo) / (kv_hi - kv_lo), 0, 1)
-         s*_t = s_min + (s_max - s_min) * max(u_Q, u_M)
-     with log-step smoothness guard |log(s*_t / s*_{t-1})| <= max_log_step (bounding P_H).
-  3. Concurrency-Safe Stabilized Log-Threshold Controller with Self-Calibrated Warm-Start
-     (`DynamicLogThresholdController` + `calibrate_initial_threshold`):
-     At the exact instant the predictor gate opens after m warmup trajectories, ConPAREX solves
-     the provably monotone Laplace-smoothed calibration equation
-         Q_cons(b) = (sum_{i=1}^m q_i(b) + b) / (m + 1) <= s_min
-     to set b0 in [s_min, min(b_max, b0_cal_cap, (m+1)*s_min)] without gold labels, eliminating
-     log-space cold-start ramp lag before applying:
-         L_{t+1} = min(log b_max, L_t + (eta / s_scale) * (s*_t - q_t)),
-     with stabilized concurrent effective gain g = eta / s_scale = 1.0 (default eta=0.05, s_scale=0.05).
-     Under the fixed-step theorem assumptions it satisfies the exact finite-stream Theorem 1 bound:
-         (1/N) sum q_t <= (1/N) sum s*_t + [(s0 / eta) * ln(b0 / s_min) + C_max * (b_max - s_min)] / N.
-  4. Coupled Risk-Safe Graceful KV Reclamation (`select_risk_safe_kv_shed`):
-     When KV occupancy >= rho_shed (default 0.92), gracefully early-exits the lowest-risk eligible
-     active request while obeying the Theorem-1 safety line (p <= min(b_shed, b_max) when
-     L >= log s_min; p <= exp(L) when L < log s_min). Coupling KV reclamation with dynamic s*_t
-     is evaluated against the same reclamation rule attached to static PAREX.
+  2. Level 1 — Macro Allocation Across Time (`ConParexScheduler` + `DynamicLogThresholdController`):
+     Maps instantaneous waiting queue depth |W(t)| and KV-cache occupancy rho_kv(t) monotonically to
+     bounded risk target s*_t in [s_min, s_max], tracked by a fixed-scale dual log-threshold L_t = log b_t:
+         L_{t+1} = min(log b_max, L_t + (eta / s_scale) * (s*_t - q_t)),   g = eta / s_scale = 1.0,
+     initialized at gate opening to its finite-sample empirical equilibrium b0 via Laplace-smoothed
+     warm-up calibration Q_cons(b0) <= s_min (Lemma 1).
+  3. Level 2 — Micro Allocation Across Concurrent Requests (Proactive & Reactive Risk-Density Control):
+     Minimizing second-moment queueing delay and KV memory-time integral (Pollaczek-Khinchine) under
+     dual price b_t yields the unified risk-per-KV-cost ratio for both proactive checkpoints and
+     reactive KV reclamation, smoothly enclosed by Theorem 1's dual conservation envelope:
+       * Proactive checkpoint exit: p_{i,k} <= min(b_max, b_t * w_safe(phi_KV, u(t), L_t)),
+         where phi_KV = (|x_i| + n_{i,k}) / (M_KV / C_max) is the request's fair-slot KV ratio.
+       * Reactive KV reclamation: at projected KV exhaustion (rho_proj >= rho_shed), gracefully exits
+         argmin_{j: p_j <= p_cap(L_t)} p_j / max(512, m_j).
+     Exact finite-stream score conservation (Theorem 1) holds to machine precision across all exits.
 """
 from __future__ import annotations
 
@@ -68,16 +58,15 @@ class ConParexConfig:
     b_max: float = 0.50
     self_calibrate_b0: bool = True
     b0_cal_cap: float = 0.25
-    # Coupled Risk-Safe Graceful KV Reclamation
+    # Level 2: Unified Risk-Density Allocation (proactive footprint weighting + reactive KV reclamation)
     enable_kv_shedding: bool = True
     rho_shed: float = 0.92
     b_shed: float = 0.25
-    shed_criterion: str = "min_risk"
-    shed_on_projected_oom: bool = False
-    # Live controller threshold + Pollaczek-Khinchine footprint-weighted risk allocation
-    live_threshold: bool = False
-    tail_alpha_pk: float = 0.0
-    tail_alpha_cong: float = 0.0
+    shed_criterion: str = "risk_density"
+    shed_on_projected_oom: bool = True
+    live_threshold: bool = True
+    tail_alpha_pk: float = 3.0
+    tail_alpha_cong: float = 5.0
     # Online non-stationary risk predictor
     predictor_mode: str = "ewma"         # 'ewma' | 'continual' | 'freeze'
     forget_gamma: float = 0.995
@@ -102,15 +91,15 @@ def make_conparex(
     enable_kv_shedding: bool = True,
     rho_shed: float = 0.92,
     b_shed: float = 0.25,
-    shed_criterion: str = "min_risk",
-    shed_on_projected_oom: bool = False,
-    live_threshold: bool = False,
-    tail_alpha_pk: float = 0.0,
-    tail_alpha_cong: float = 0.0,
+    shed_criterion: str = "risk_density",
+    shed_on_projected_oom: bool = True,
+    live_threshold: bool = True,
+    tail_alpha_pk: float = 3.0,
+    tail_alpha_cong: float = 5.0,
     predictor_mode: str = "ewma",
     forget_gamma: float = 0.995,
 ) -> LyapunovParexPolicy:
-    """Construct a ConPAREX serving policy (or one of its cleanly controlled ablations)."""
+    """Construct a canonical ConPAREX serving policy (or one of its cleanly controlled ablations)."""
     if not (0.0 < s_min <= s_max <= b_max <= 1.0):
         raise ValueError("require 0 < s_min <= s_max <= b_max <= 1")
     if eta <= 0.0 or s_scale <= 0.0:
@@ -142,13 +131,16 @@ def make_conparex(
         gain = eta / s_scale
         if abs(gain - 1.0) > 1e-6:
             tags.append(f"g={gain:g}")
-        if live_threshold:
-            tags.append("live")
-        if tail_alpha_pk > 0.0:
-            tags.append(f"pk={tail_alpha_pk:g}")
-        if tail_alpha_cong > 0.0:
-            tags.append(f"cong={tail_alpha_cong:g}")
-        if shed_criterion != "min_risk":
+        if (not live_threshold) and tail_alpha_pk == 0.0 and tail_alpha_cong == 0.0:
+            tags.append("uniform")
+        else:
+            if not live_threshold:
+                tags.append("snap-b")
+            if abs(tail_alpha_pk - 3.0) > 1e-9:
+                tags.append(f"pk={tail_alpha_pk:g}")
+            if abs(tail_alpha_cong - 5.0) > 1e-9:
+                tags.append(f"cong={tail_alpha_cong:g}")
+        if shed_criterion != "risk_density":
             tags.append(shed_criterion)
         name = "ConPAREX" if not tags else f"ConPAREX({','.join(tags)})"
 

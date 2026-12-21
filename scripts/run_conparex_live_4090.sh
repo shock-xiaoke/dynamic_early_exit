@@ -252,7 +252,30 @@ PY
   fi
 fi
 
-echo "=== Resolved Live Serving Parameters: ARRIVAL_RPS=$ARRIVAL_RPS, SLO_S=$SLO_S, WAVE=$WAVE_PROFILE, MAX_CONC=$MAX_CONCURRENCY ==="
+# Resolve real GPU KV pool token capacity from vLLM startup log (GPU blocks * 16) or calibrated_hw.json
+LIVE_KV_CAP="${LIVE_KV_CAP:-auto}"
+if [[ "$LIVE_KV_CAP" == "auto" ]]; then
+  LIVE_KV_CAP="$(python - "$VLLM_LOG" "$OUT/calibrated_hw.json" <<'PY'
+import json, pathlib, re, sys
+vllm_log = pathlib.Path(sys.argv[1])
+hw_json = pathlib.Path(sys.argv[2])
+if vllm_log.is_file():
+    txt = vllm_log.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r"#\s*GPU blocks:\s*(\d+)", txt)
+    if m:
+        print(int(m.group(1)) * 16)
+        raise SystemExit(0)
+if hw_json.is_file():
+    d = json.loads(hw_json.read_text(encoding="utf-8"))
+    if "kv_capacity_tokens" in d:
+        print(int(d["kv_capacity_tokens"]))
+        raise SystemExit(0)
+print(46080)
+PY
+)"
+fi
+
+echo "=== Resolved Live Serving Parameters: ARRIVAL_RPS=$ARRIVAL_RPS, SLO_S=$SLO_S, WAVE=$WAVE_PROFILE, MAX_CONC=$MAX_CONCURRENCY, LIVE_KV_CAP=$LIVE_KV_CAP ==="
 
 # 4. C7b Live Concurrent Bursty Serving
 EFFECTIVE_LIMIT="$(wc -l < "$PROMPTS_JSONL" | tr -d '[:space:]')"
@@ -271,6 +294,7 @@ for POL in $POLICIES; do
     --max-concurrency "$MAX_CONCURRENCY"
     --max-answer-tokens "$MAX_ANSWER_TOKENS"
     --kv-shed-watermark "$KV_SHED_WATERMARK"
+    --kv-capacity-tokens "$LIVE_KV_CAP"
     --slo-s "$SLO_S"
     --limit "$EFFECTIVE_LIMIT"
     --wait-idle

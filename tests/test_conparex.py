@@ -18,13 +18,23 @@ from dynamic_parex.workloads import build_bursty_wave_workload, estimate_full_ca
 
 
 def test_conparex_factory_and_oscillation_diagnostics():
-    """Verify ConPAREX defaults (stabilized gain g=1.0, KV shedding enabled) and oscillation metrics."""
+    """Verify canonical unified ConPAREX defaults (dual risk-density allocation, g=1.0, self-cal b0, KV shedding)."""
     pol = make_conparex()
     assert pol.name == "ConPAREX"
     assert pol.supports_kv_shedding is True
     assert pol.cfg.self_calibrate_b0 is True
+    assert pol.cfg.live_threshold is True
+    assert pol.cfg.tail_alpha_pk == 3.0
+    assert pol.cfg.tail_alpha_cong == 5.0
+    assert pol.cfg.shed_criterion == "risk_density"
+    assert pol.cfg.shed_on_projected_oom is True
     assert pol.scheduler_kind == "simple_load"
     assert abs((pol.ctrl.eta / pol.ctrl.s_scale) - 1.0) < 1e-12
+
+    pol_unif = make_conparex(
+        live_threshold=False, tail_alpha_pk=0.0, tail_alpha_cong=0.0, shed_criterion="min_risk", shed_on_projected_oom=False
+    )
+    assert "uniform" in pol_unif.name
 
     pol_cold = make_conparex(self_calibrate_b0=False)
     assert pol_cold.name == "ConPAREX(cold-b0)"
@@ -34,9 +44,11 @@ def test_conparex_factory_and_oscillation_diagnostics():
     assert pol_ns.name == "ConPAREX(no-shed)"
     assert pol_ns.supports_kv_shedding is False
 
-    # Live runner accepts conparex, conparex_cold_b0 & conparex_no_shed cleanly
+    # Live runner accepts conparex, conparex_uniform, conparex_cold_b0 & conparex_no_shed cleanly
     lp = _build_live_policy("conparex", slo_s=45.0, V=5.0)
-    assert lp.name == "ConPAREX" and lp.supports_kv_shedding is True and lp.cfg.self_calibrate_b0 is True
+    assert lp.name == "ConPAREX" and lp.supports_kv_shedding is True and lp.cfg.self_calibrate_b0 is True and lp.cfg.live_threshold is True
+    lp_unif = _build_live_policy("conparex_uniform", slo_s=45.0, V=5.0)
+    assert lp_unif.name == "ConPAREX(uniform)" and lp_unif.cfg.live_threshold is False
     lp_cold = _build_live_policy("conparex_cold_b0", slo_s=45.0, V=5.0)
     assert lp_cold.name == "ConPAREX(cold-b0)" and lp_cold.supports_kv_shedding is True and lp_cold.cfg.self_calibrate_b0 is False
     lp_ns = _build_live_policy("conparex_no_shed", slo_s=45.0, V=5.0)
