@@ -24,6 +24,7 @@ CONPAREX_PALETTE = {
     "Static-EWMA(s*=0.02)+Shed": "#E15759",
     "Static-EWMA(s*=0.04)+Shed": "#FF9D9A",
     "ConPAREX(no-shed)": "#59A14F",
+    "ConPAREX(cold-b0)": "#FF7F0E",
     "ConPAREX": "#1F77B4",
     "ConPAREX(dec-eta)": "#9467BD",
     "ConPAREX(freeze200)": "#2E8B57",
@@ -365,6 +366,56 @@ def plot_c2f_fair_frontiers(c2f_dir: Path, out_dir: Path) -> Optional[Path]:
     return _save(fig, out_dir / "fig_c2f_fair_frontiers")
 
 
+def plot_b0_ablation(b0_dir: Path, out_dir: Path) -> Optional[Path]:
+    csv_p = b0_dir / "b0_ablation_mean.csv"
+    if not csv_p.is_file():
+        return None
+    df = pd.read_csv(csv_p)
+    if df.empty:
+        return None
+    show_pols = [
+        p for p in ("DEER@0.95", "Static-EWMA(s*=0.02)+Shed", "ConPAREX(cold-b0)", "ConPAREX")
+        if p in df["policy"].unique()
+    ]
+    if not show_pols:
+        return None
+
+    df = df.copy()
+    df["regime_lbl"] = df["kv_regime"].astype(str) + "\n" + df["horizon"].astype(str)
+    regimes = list(dict.fromkeys(df["regime_lbl"].tolist()))
+    x = np.arange(len(regimes))
+    width = 0.8 / max(1, len(show_pols))
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.5))
+    panels = [
+        ("first_half_p95_s", 1.0, "First-Half P95 Latency (s)", "Cold-Start Transient (First Half)"),
+        ("e2e_p95_s", 1.0, "Overall P95 Latency (s)", "Full-Stream Tail Latency"),
+        ("disagreement_rate", 100.0, "Actual Endpoint Disagreement (%)", "Answer Disagreement Cost"),
+    ]
+    for ax, (col, scale, yl, title) in zip(axes, panels):
+        for idx, pol in enumerate(show_pols):
+            vals = []
+            for rg in regimes:
+                sub = df[(df["regime_lbl"] == rg) & (df["policy"] == pol)]
+                vals.append(scale * float(sub[col].iloc[0]) if not sub.empty else float("nan"))
+            ax.bar(
+                x + (idx - (len(show_pols) - 1) / 2.0) * width,
+                vals,
+                width=width,
+                label=pol,
+                color=_color(pol, idx),
+            )
+        ax.set_xticks(x)
+        ax.set_xticklabels(regimes, fontsize=8.3)
+        ax.set_ylabel(yl)
+        ax.set_title(title, fontsize=10.5)
+        ax.grid(True, axis="y", alpha=0.25)
+
+    axes[0].legend(fontsize=7.8, loc="upper left")
+    fig.suptitle("Native Self-Calibrated Threshold b0 (Lemma 1) vs. Cold Start b0=s_min", fontsize=12, y=1.03)
+    return _save(fig, out_dir / "fig_b0_ablation")
+
+
 def plot_all_conparex(exp_root: Path, fig_out: Optional[Path] = None) -> List[Path]:
     root = Path(exp_root).resolve()
     out = Path(fig_out).resolve() if fig_out is not None else (root / "figures")
@@ -377,6 +428,7 @@ def plot_all_conparex(exp_root: Path, fig_out: Optional[Path] = None) -> List[Pa
         plot_c4_domain_shift(root / "C4" / "c4_domain_shift_by_stage.csv", out),
         plot_c5_gain_and_theorems(root / "C5", out),
         plot_c6_smax_frontier(root / "C6" / "c6_smax_sensitivity.csv", out),
+        plot_b0_ablation(root / "B0", out),
     ):
         if p is not None:
             made.append(p)

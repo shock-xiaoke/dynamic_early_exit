@@ -12,6 +12,7 @@ from typing import Dict, List, Sequence
 
 from .conparex_suite import (
     plan_c3_kv_capacities,
+    run_b0_ablation,
     run_c1_capacity_sweep,
     run_c2_bursty_pareto,
     run_c2f_fair_controls,
@@ -276,7 +277,7 @@ def _cmd_conparex_server(args: argparse.Namespace) -> int:
     c2_scales = _parse_float_list(args.c2_scales) if args.c2_scales else None
     rotations = _parse_int_list(args.rotations)
 
-    allowed = {"C1", "C2", "C2F", "C3", "C4", "C5", "C6"}
+    allowed = {"C1", "C2", "C2F", "C3", "C4", "C5", "C6", "B0"}
     if not exps or not exps <= allowed:
         raise ValueError(f"Choose experiments from {sorted(allowed)}; got {sorted(exps)}")
     if not seeds or not rotations or not kv_caps or any(k <= 0 for k in kv_caps):
@@ -385,6 +386,13 @@ def _cmd_conparex_server(args: argparse.Namespace) -> int:
                     cell, hw, cell_out / "C6", order_seeds=seeds, max_requests=args.max_requests
                 )
                 all_dfs.append(d6); all_audits.extend(a6)
+            if "B0" in exps:
+                print(f"[B0] {cell.cell_name} ({hw.name}) ...", flush=True)
+                horizons = (200, args.max_requests) if args.max_requests is not None else (200, None)
+                db0, ab0 = run_b0_ablation(
+                    cell, hw, cell_out / "B0", horizons=horizons, order_seeds=seeds
+                )
+                all_dfs.append(db0); all_audits.extend(ab0)
             if not args.no_plot:
                 plot_all_conparex(cell_out)
             if all_dfs and exps - {"C4"}:

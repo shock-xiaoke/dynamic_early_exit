@@ -158,14 +158,23 @@ def grade_live_directory(
         known_gold = [v for v in gold_vals if math.isfinite(v)]
         tot_gen = float((rdf["reasoning_tokens"] + rdf["readout_tokens"]).sum())
         e2e_p95 = float(sdata.get("e2e_p95_s", rdf["e2e_latency_s"].quantile(0.95)))
+        half_n = max(1, len(rdf) // 2)
+        rdf_first = rdf.iloc[:half_n]
+        rdf_second = rdf.iloc[half_n:]
+        b0_val = sdata.get("b0_calibrated")
         row = dict(
             policy_key=pol_key,
             policy=str(sdata.get("policy", pol_key)),
             n=int(len(rdf)),
+            b0_calibrated=float(b0_val) if b0_val is not None else float("nan"),
             e2e_mean_s=float(sdata.get("e2e_mean_s", rdf["e2e_latency_s"].mean())),
             e2e_p50_s=float(sdata.get("e2e_p50_s", rdf["e2e_latency_s"].quantile(0.50))),
             e2e_p95_s=e2e_p95,
             e2e_p99_s=float(sdata.get("e2e_p99_s", rdf["e2e_latency_s"].quantile(0.99))),
+            first_half_p95_s=float(rdf_first["e2e_latency_s"].quantile(0.95)),
+            first_half_slo=float(rdf_first["slo_met"].mean()),
+            second_half_p95_s=float(rdf_second["e2e_latency_s"].quantile(0.95)) if len(rdf_second) > 0 else float("nan"),
+            second_half_slo=float(rdf_second["slo_met"].mean()) if len(rdf_second) > 0 else float("nan"),
             p95_speedup_vs_live_full=(full_p95_s / max(1e-6, e2e_p95)) if math.isfinite(full_p95_s) else float("nan"),
             queue_wait_mean_s=float(sdata.get("queue_wait_mean_s", rdf["queue_wait_s"].mean())),
             slo_attainment=float(sdata.get("slo_attainment", rdf["slo_met"].mean())),
@@ -202,9 +211,10 @@ def grade_live_directory(
         "static_parex_shed": 4,
         "static_parex_04": 5,
         "static_parex_04_shed": 6,
-        "conparex_no_shed": 7,
-        "conparex": 8,
-        "lyapunov_parex": 9,
+        "conparex_cold_b0": 7,
+        "conparex_no_shed": 8,
+        "conparex": 9,
+        "lyapunov_parex": 10,
     }
     df_sum = pd.DataFrame(summary_rows)
     df_sum["_rank"] = df_sum["policy_key"].map(lambda k: order_rank.get(k, 99))
@@ -308,6 +318,7 @@ def _plot_live_traces(live_dir: Path, out_dir: Path) -> Optional[Path]:
         ("full", "Full"),
         ("static_parex", "Static-EWMA(s*=0.02)"),
         ("static_parex_shed", "Static-EWMA(s*=0.02)+Shed"),
+        ("conparex_cold_b0", "ConPAREX(cold-b0)"),
         ("conparex_no_shed", "ConPAREX(no-shed)"),
         ("conparex", "ConPAREX"),
     ]
@@ -351,7 +362,10 @@ def _plot_live_traces(live_dir: Path, out_dir: Path) -> Optional[Path]:
         dc = traces["ConPAREX"]
         axes[3].plot(dc["wall_s"], 100.0 * dc["s_star"], color="#1F77B4", linewidth=2.2, label="ConPAREX Dynamic s*_t (%)")
         ax3r = axes[3].twinx()
-        ax3r.plot(dc["wall_s"], dc["b"], color="#D08770", linestyle="--", linewidth=1.8, label="Stopping Threshold b_t")
+        ax3r.plot(dc["wall_s"], dc["b"], color="#D08770", linestyle="--", linewidth=1.8, label="ConPAREX b_t (SelfCal)")
+        if "ConPAREX(cold-b0)" in traces:
+            dc_cold = traces["ConPAREX(cold-b0)"]
+            ax3r.plot(dc_cold["wall_s"], dc_cold["b"], color="#FF7F0E", linestyle=":", linewidth=1.8, label="ConPAREX(cold-b0) b_t")
         axes[3].set_ylabel("Risk Target s*_t (%)")
         ax3r.set_ylabel("Threshold b_t")
         axes[3].legend(loc="upper left", fontsize=8)

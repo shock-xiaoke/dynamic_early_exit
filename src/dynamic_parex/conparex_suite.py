@@ -1116,6 +1116,127 @@ def run_c6_smax_sensitivity(
     return df, audits
 
 
+# ==============================================================================
+# B0 Ablation: Native Self-Calibrated Initial Threshold (Lemma 1) vs Cold b0=s_min
+# ==============================================================================
+def run_b0_ablation(
+    cell: CellDataset,
+    hw: HardwareProfile,
+    out_dir: Path,
+    horizons: Sequence[Optional[int]] = (200, None),
+    order_seeds: Sequence[int] = (0, 1, 2, 3, 4),
+    rotation: int = 0,
+) -> Tuple[pd.DataFrame, List[dict]]:
+    """Evaluate ConPAREX native Laplace-smoothed self-calibrated b0 vs cold b0=s_min.
+
+    Evaluates across both short edge-restart horizons (e.g. N=200, matching live GPU streams)
+    and full-stream horizons under both default and tight KV capacities, recording first-half
+    transient metrics alongside full-stream metrics.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prof = default_load_profile_for_model(cell.model)
+    lscale = float(max(prof["c2_bursty_scales"]))
+    slo_s = calibrate_slo_for_cell(cell, hw)
+    base_views = [(q, cell.budgets[(i + rotation) % len(cell.budgets)]) for i, q in enumerate(cell.test_qids)]
+    cap_rps = estimate_full_capacity_rps(cell.trajectories, base_views, hw)
+
+    # Include default KV pool plus one feasible tight-KV pool
+    tight_candidates = (16384, 20480, 24576)
+    plan = plan_c3_kv_capacities(cell, hw, list(tight_candidates) + [hw.kv_capacity_tokens], order_seeds, rotation)
+    tight_kv = next((k for k in tight_candidates if k in plan["feasible_capacities"] and k < hw.kv_capacity_tokens), None)
+    kv_list: List[Tuple[str, int]] = [("default_kv", int(hw.kv_capacity_tokens))]
+    if tight_kv is not None:
+        kv_list.append((f"tight_kv_{tight_kv}", int(tight_kv)))
+
+    makers: List[Callable[[], ServingPolicy]] = [
+        lambda: FullPolicy(),
+        lambda: DeerPolicy(0.95),
+        lambda: ConcurrentLaserPolicy(LaserConfig(load_mode="total"), name="LASER"),
+        lambda: make_static_parex(s_star=0.02, mode="ewma", s_scale=0.05, enable_kv_shedding=True, name="Static-EWMA(s*=0.02)+Shed"),
+        lambda: make_conparex(enable_kv_shedding=True, self_calibrate_b0=False, name="ConPAREX(cold-b0)"),
+        lambda: make_conparex(enable_kv_shedding=True, self_calibrate_b0=True, name="ConPAREX"),
+    ]
+
+    rows: List[dict] = []
+    audits: List[dict] = []
+    for kv_tag, kv_cap in kv_list:
+        hw_run = dataclasses.replace(hw, name=f"{hw.name}_{kv_tag}", kv_capacity_tokens=int(kv_cap), slo_e2e_s=slo_s)
+        sim = EdgeGPUSimulator(cell.trajectories, hw_run, measure_policy_cpu=False, trace_stride=20)
+        for max_req in horizons:
+            h_label = f"N{max_req}" if max_req is not None else f"full_N{len(cell.test_qids)}"
+            for seed in order_seeds:
+                wl = build_bursty_wave_workload(
+                    cell=cell,
+                    base_capacity_rps=cap_rps * lscale,
+                    order_seed=seed,
+                    rotation=rotation,
+                    arrival_seed=17000 + seed * 67 + (0 if max_req is None else int(max_req)) + (kv_cap % 97),
+                    max_requests=max_req,
+                )
+                for mk in makers:
+                    pol = mk()
+                    res = sim.run(pol, wl)
+                    outs = res.outcomes
+                    half = max(1, len(outs) // 2)
+                    first_h, second_h = outs[:half], outs[half:]
+                    row = dict(
+                        experiment="B0_ABL",
+                        cell=cell.cell_name,
+                        model=cell.model,
+                        dataset=cell.dataset,
+                        kv_regime=kv_tag,
+                        kv_capacity_tokens=int(kv_cap),
+                        horizon=h_label,
+                        load_mult_vs_full=float(lscale),
+                        order_seed=int(seed),
+                        policy=res.policy_name,
+                        b0_calibrated=float(pol.b0_calibrated) if getattr(pol, "b0_calibrated", None) is not None else float("nan"),
+                        first_half_p95_s=float(np.quantile([o.e2e_latency_s for o in first_h], 0.95)),
+                        first_half_slo=float(np.mean([o.slo_met for o in first_h])),
+                        first_half_early_rate=float(np.mean([o.early for o in first_h])),
+                        second_half_p95_s=float(np.quantile([o.e2e_latency_s for o in second_h], 0.95)) if second_h else float("nan"),
+                        second_half_slo=float(np.mean([o.slo_met for o in second_h])) if second_h else float("nan"),
+                    )
+                    row.update(res.summary)
+                    rows.append(row)
+                    aud = _audit_row("B0_ABL", f"{cell.cell_name}_{kv_tag}_{h_label}_s{seed}", res)
+                    if aud is not None:
+                        audits.append(aud)
+
+    df = _attach_concurrent_full_ratio(pd.DataFrame(rows), ["cell", "kv_regime", "horizon", "order_seed"])
+    df.to_csv(out_dir / "b0_ablation.csv", index=False)
+    df_mean = df.groupby(["cell", "model", "dataset", "kv_regime", "kv_capacity_tokens", "horizon", "policy"], as_index=False).mean(numeric_only=True)
+    df_mean.to_csv(out_dir / "b0_ablation_mean.csv", index=False)
+
+    # Paired delta table: ConPAREX (native self-calibrated b0) minus ConPAREX(cold-b0)
+    deltas: List[dict] = []
+    for (kv_tag, h_lbl), grp in df_mean.groupby(["kv_regime", "horizon"]):
+        r_cold = grp[grp["policy"] == "ConPAREX(cold-b0)"]
+        r_warm = grp[grp["policy"] == "ConPAREX"]
+        if r_cold.empty or r_warm.empty:
+            continue
+        c, w = r_cold.iloc[0], r_warm.iloc[0]
+        deltas.append(
+            dict(
+                cell=cell.cell_name,
+                kv_regime=kv_tag,
+                horizon=h_lbl,
+                b0_calibrated_mean=float(w["b0_calibrated"]),
+                p95_cold_s=float(c["e2e_p95_s"]),
+                p95_warm_s=float(w["e2e_p95_s"]),
+                p95_delta_pct=100.0 * (float(w["e2e_p95_s"]) - float(c["e2e_p95_s"])) / max(1e-6, float(c["e2e_p95_s"])),
+                first_half_p95_delta_pct=100.0 * (float(w["first_half_p95_s"]) - float(c["first_half_p95_s"])) / max(1e-6, float(c["first_half_p95_s"])),
+                slo_delta_pp=100.0 * (float(w["slo_attainment"]) - float(c["slo_attainment"])),
+                first_half_slo_delta_pp=100.0 * (float(w["first_half_slo"]) - float(c["first_half_slo"])),
+                dis_delta_pp=100.0 * (float(w["disagreement_rate"]) - float(c["disagreement_rate"])),
+                acc_delta_pp=100.0 * (float(w["gold_accuracy"]) - float(c["gold_accuracy"])),
+                preemptions_delta_pct=100.0 * (float(w["total_preemptions"]) - float(c["total_preemptions"])) / max(1e-6, float(c["total_preemptions"])) if c["total_preemptions"] > 0 else 0.0,
+            )
+        )
+    pd.DataFrame(deltas).to_csv(out_dir / "b0_ablation_deltas.csv", index=False)
+    return df, audits
+
+
 def write_conparex_audit(
     out_root: Path,
     audits: List[dict],

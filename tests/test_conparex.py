@@ -34,9 +34,11 @@ def test_conparex_factory_and_oscillation_diagnostics():
     assert pol_ns.name == "ConPAREX(no-shed)"
     assert pol_ns.supports_kv_shedding is False
 
-    # Live runner accepts conparex & conparex_no_shed cleanly
+    # Live runner accepts conparex, conparex_cold_b0 & conparex_no_shed cleanly
     lp = _build_live_policy("conparex", slo_s=45.0, V=5.0)
-    assert lp.name == "ConPAREX" and lp.supports_kv_shedding is True
+    assert lp.name == "ConPAREX" and lp.supports_kv_shedding is True and lp.cfg.self_calibrate_b0 is True
+    lp_cold = _build_live_policy("conparex_cold_b0", slo_s=45.0, V=5.0)
+    assert lp_cold.name == "ConPAREX(cold-b0)" and lp_cold.supports_kv_shedding is True and lp_cold.cfg.self_calibrate_b0 is False
     lp_ns = _build_live_policy("conparex_no_shed", slo_s=45.0, V=5.0)
     assert lp_ns.supports_kv_shedding is False
 
@@ -151,3 +153,33 @@ def test_c2f_fair_controls_and_plot(tmp_path: Path):
     figs = plot_all_conparex(out)
     assert any(p.name == "fig_c2f_fair_frontiers.png" for p in figs)
     assert (out / "figures" / "fig_c2f_fair_frontiers.pdf").is_file()
+
+
+def test_b0_ablation_and_plot(tmp_path: Path):
+    """Verify B0 ablation compares native SelfCal-b0 vs cold b0=s_min across horizons & KV pools and plots cleanly."""
+    from dynamic_parex.conparex_suite import run_b0_ablation, write_conparex_audit
+    from dynamic_parex.plotting_conparex import plot_all_conparex
+
+    cell = generate_synthetic_cell(n_questions=100, domain="synthetic_b0", seed=37, mean_natural_tokens=3000.0)
+    hw = HardwareProfile(name="b0_hw", kv_capacity_tokens=32768, max_batch_size=12, slo_e2e_s=45.0)
+    out = tmp_path / "cell_b0"
+    df, audits = run_b0_ablation(
+        cell, hw, out / "B0", horizons=(60, 100), order_seeds=(0,)
+    )
+    assert not df.empty
+    assert {"ConPAREX", "ConPAREX(cold-b0)", "Static-EWMA(s*=0.02)+Shed", "DEER@0.95"} <= set(df["policy"].unique())
+    assert (out / "B0" / "b0_ablation.csv").is_file()
+    assert (out / "B0" / "b0_ablation_mean.csv").is_file()
+    assert (out / "B0" / "b0_ablation_deltas.csv").is_file()
+    b0_warm = df[df["policy"] == "ConPAREX"]["b0_calibrated"].to_numpy(float)
+    assert np.isfinite(b0_warm).all() and (b0_warm >= 0.01).all() and (b0_warm <= 0.25).all()
+    b0_cold = df[df["policy"] == "ConPAREX(cold-b0)"]["b0_calibrated"].to_numpy(float)
+    assert np.isnan(b0_cold).all()
+
+    manifest = write_conparex_audit(out, audits, [df], extra_meta=dict(data_kind="synthetic_smoke_only"))
+    assert manifest["theorem1_all_passed"] is True
+    assert manifest["resource_conservation_passed"] is True
+
+    figs = plot_all_conparex(out)
+    assert any(p.name == "fig_b0_ablation.png" for p in figs)
+    assert (out / "figures" / "fig_b0_ablation.pdf").is_file()
