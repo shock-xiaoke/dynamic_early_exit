@@ -13,9 +13,12 @@ import pytest
 from dynamic_parex.live.calibrate_gpu import benchmark_vllm_http, parse_vllm_kv_usage
 from dynamic_parex.live.grade_live import grade_live_directory
 from dynamic_parex.live.parsing import (
+    boxed_end,
     compute_boxed_confidence,
+    compute_induced_boxed_confidence,
     last_boxed,
     make_answer_equiv,
+    parse_induced_boxed_answer,
     parse_live_answer,
 )
 from dynamic_parex.live.vllm_runner import main as live_runner_main
@@ -43,6 +46,24 @@ def test_format_aware_parsing_and_boxed_confidence():
     lps = [-2.0, -0.5, -0.02, -0.1, -3.0]
     conf = compute_boxed_confidence(txt, lps, tokens)
     assert conf is not None and conf == pytest.approx(0.98019867, rel=1e-4)
+
+    # Induced boxed parsing (exact ACL cs-paper-v0.3 protocol after `**Final Answer**\n\boxed{`)
+    assert boxed_end(r"\frac{3}{4}} trailing") == len(r"\frac{3}{4}}")
+    assert boxed_end(r"\{1, 2\}}") == len(r"\{1, 2\}}")
+    assert boxed_end(r"\frac{3}{4}") is None
+    ans_m, end_m = parse_induced_boxed_answer(r"\frac{3}{4}} extra text", "math")
+    assert ans_m == r"\frac{3}{4}" and end_m == len(r"\frac{3}{4}")
+    ans_mc, end_mc = parse_induced_boxed_answer(r"\text{B}} explanation", "mc", ["A", "B", "C", "D"])
+    assert ans_mc == "B" and end_mc == len(r"\text{B}")
+    ans_num, _ = parse_induced_boxed_answer("1,250} done", "numeric")
+    assert ans_num == "1,250"
+    assert parse_induced_boxed_answer("B without close", "mc", ["A", "B"]) == (None, None)
+
+    # Induced boxed confidence strictly scores content tokens before outer `}`
+    ind_tokens = ["B", "}", " extra"]
+    ind_lps = [-0.03, -2.5, -4.0]
+    ind_conf = compute_induced_boxed_confidence("B} extra", 1, ind_lps, ind_tokens)
+    assert ind_conf is not None and ind_conf == pytest.approx(0.9704455, rel=1e-4)
 
 
 def test_parse_vllm_metrics_with_apc_counters():
@@ -131,17 +152,18 @@ def test_mock_vllm_http_c7a_c7b_and_offline_grader_e2e(tmp_path: Path):
             time.sleep(0.002 if warm else 0.006)
 
             if is_readout:
+                assert prompt.rstrip().endswith(r"\boxed{"), f"Expected induced boxed prompt, got tail: {prompt[-40:]!r}"
                 # Choose deterministic answer from question tag in prompt
                 ans_letter = "B" if "Q_EVEN" in prompt else "C"
                 # Early checkpoint (short prefix) has lower confidence than later reasoning
                 n_steps = prompt.count("STEP;")
                 lp = -0.015 if n_steps >= 1 else -0.25
-                tokens = ["Final ", r"\boxed{", ans_letter, "}"]
-                tok_lps = [-0.1, -0.05, lp, -0.05]
+                tokens = [ans_letter, "}"]
+                tok_lps = [lp, -0.05]
                 resp = dict(
                     choices=[
                         dict(
-                            text=f"Final \\boxed{{{ans_letter}}}",
+                            text=f"{ans_letter}}}",
                             finish_reason="stop",
                             logprobs=dict(tokens=tokens, token_logprobs=tok_lps),
                         )

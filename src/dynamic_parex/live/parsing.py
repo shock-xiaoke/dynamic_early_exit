@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import re
 from fractions import Fraction
-from typing import Callable, Iterable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 _BOX_OPEN = re.compile(r"\\(?:boxed|fbox)\s*\{")
 _ANSWER_IS_NUM = re.compile(r"(?:answer is|####)\s*[:\s]*\$?\s*(-?[\d,]*\.?\d+)", re.I)
@@ -38,6 +38,91 @@ def last_boxed(text: Optional[str]) -> Optional[str]:
                     return text[m.end() : i].strip()
             i += 1
     return None
+
+
+def boxed_end(payload: Optional[str]) -> Optional[int]:
+    """Exact replica of `edgeexit.shortprobe.answer.boxed_end` for an already-opened `\\boxed{` prefix.
+
+    Returns 1-based end index including the matching outer closing brace `}`, or None if unclosed.
+    Escaped braces (`\\{`, `\\}`) are treated as literal math symbols rather than box delimiters.
+    """
+    if not payload:
+        return None
+    depth = 1
+    for i, ch in enumerate(payload):
+        slashes = len(payload[:i]) - len(payload[:i].rstrip("\\"))
+        if slashes % 2:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def parse_induced_boxed_answer(
+    generated_text: Optional[str],
+    answer_format: str = "math",
+    valid_letters: Optional[Sequence[str]] = None,
+) -> Tuple[Optional[str], Optional[int]]:
+    """Parse completion generated immediately after an induced `\\boxed{` prefix.
+
+    Returns `(parsed_answer, content_end_char_offset)`:
+      * Uses brace-balanced `boxed_end` to isolate the exact content before the matching outer `}`;
+      * Applies format-aware normalization (`mc`, `numeric`, `math`);
+      * Returns `(None, None)` if the closing brace never appeared or content is empty.
+    """
+    if not generated_text:
+        return None, None
+    end = boxed_end(generated_text)
+    if end is None:
+        return None, None
+    content_end = end - 1
+    raw = generated_text[:content_end].strip()
+    if not raw:
+        return None, None
+    fmt = (answer_format or "math").lower()
+    if fmt == "mc":
+        return normalize_mc_letter(raw, valid_letters=valid_letters), content_end
+    if fmt == "numeric":
+        return parse_numeric("\\boxed{" + raw + "}"), content_end
+    return raw, content_end
+
+
+def compute_induced_boxed_confidence(
+    generated_text: str,
+    content_end: int,
+    token_logprobs: Sequence[Optional[float]],
+    tokens: Optional[Sequence[str]] = None,
+) -> Optional[float]:
+    """Geometric-mean token probability strictly over the induced boxed content tokens.
+
+    Mirrors `edgeexit.atp.answer.decode`: excludes whitespace-only tokens, standalone outer `}`
+    closing-brace tokens, and any tokens generated after `content_end`.
+    """
+    if tokens and len(tokens) == len(token_logprobs):
+        cursor = 0
+        sel_lps: List[float] = []
+        for tok, lp in zip(tokens, token_logprobs):
+            t_str = str(tok)
+            t_start = cursor
+            t_end = cursor + len(t_str)
+            cursor = t_end
+            if t_start >= content_end:
+                break
+            if not t_str.strip():
+                continue
+            # Exclude standalone closing brace if token starts at/after content_end (handled above)
+            # or consists purely of closing brace whitespace
+            if t_str.strip() == "}" and t_end > content_end:
+                continue
+            if lp is not None and math.isfinite(float(lp)):
+                sel_lps.append(float(lp))
+        if sel_lps:
+            return float(math.exp(sum(sel_lps) / len(sel_lps)))
+    return compute_geomean_confidence(token_logprobs)
 
 
 def _last_boxed_span(text: Optional[str]) -> Optional[tuple[int, int]]:

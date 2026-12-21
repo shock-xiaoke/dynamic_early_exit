@@ -150,10 +150,10 @@ def benchmark_vllm_http(
         long_prefix = (
             f"[apc_trial_{salt_base}_{tr_i}] "
             + ("Step-by-step algebra derivation: " * 250)
-            + "\n</think>\n\nThe final answer is \\boxed{"
+            + "\n</think>\n\n**Final Answer**\n\\boxed{"
         )
-        c_s, _ = one_call(long_prefix, 24, 0.0)
-        w_s, _ = one_call(long_prefix, 24, 0.0)
+        c_s, _ = one_call(long_prefix, 16, 0.0)
+        w_s, _ = one_call(long_prefix, 16, 0.0)
         cold_times.append(c_s)
         warm_times.append(w_s)
 

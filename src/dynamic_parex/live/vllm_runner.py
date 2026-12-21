@@ -48,10 +48,14 @@ from .calibrate_gpu import parse_vllm_kv_usage
 from .parsing import (
     compute_boxed_confidence,
     compute_geomean_confidence,
+    compute_induced_boxed_confidence,
     last_boxed,
     make_answer_equiv,
+    parse_induced_boxed_answer,
     parse_live_answer,
 )
+
+DEFAULT_FORCED_INDUCER = "\n</think>\n\n**Final Answer**\n\\boxed{"
 
 
 def default_answer_equiv(a: Optional[str], b: Optional[str]) -> bool:
@@ -104,7 +108,7 @@ class VLLMLiveClient:
         self,
         base_url: str,
         model: str,
-        forced_suffix: str = "\n</think>\n\n",
+        forced_suffix: str = DEFAULT_FORCED_INDUCER,
         think_end_tag: str = "</think>",
         timeout_s: float = 3600.0,
     ):
@@ -187,34 +191,58 @@ class VLLMLiveClient:
     def trial_readout(
         self,
         prompt_plus_prefix: str,
-        max_answer_tokens: int = 192,
+        max_answer_tokens: int = 64,
         answer_format: str = "math",
         valid_letters: Optional[Sequence[str]] = None,
         forced_suffix: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[float], int, str]:
-        """Execute an APC prefix-shared greedy trial readout and return (answer, confidence, n_tok, raw_text)."""
+        """Execute an APC prefix-shared greedy trial readout and return (answer, confidence, n_tok, raw_text).
+
+        Uses the ACL paper's boxed answer inducer (`\\n</think>\\n\\n**Final Answer**\\n\\boxed{`) so the
+        model emits only the compact boxed answer content (~2-25 tokens) instead of a multi-paragraph
+        summary, and computes confidence strictly over the boxed answer content tokens before `}`.
+        """
         suffix = self.forced_suffix if forced_suffix is None else str(forced_suffix)
+        # Upgrade legacy bare think-close suffixes unless a full boxed inducer is already present
+        if suffix.strip() == self.think_end_tag:
+            suffix = self.forced_suffix
         if suffix and self.think_end_tag in suffix and prompt_plus_prefix.rstrip().endswith(self.think_end_tag):
-            probe_prompt = prompt_plus_prefix + "\n\n"
+            after_close = suffix.split(self.think_end_tag, 1)[1].lstrip("\n")
+            probe_prompt = prompt_plus_prefix + "\n\n" + after_close
         else:
             probe_prompt = prompt_plus_prefix + suffix
-        res = self._post(
-            dict(
-                model=self.model,
-                prompt=probe_prompt,
-                max_tokens=int(max_answer_tokens),
-                temperature=0.0,
-                logprobs=1,
-            )
+
+        induced_box = probe_prompt.rstrip().endswith("\\boxed{") or probe_prompt.rstrip().endswith("\\fbox{")
+        fmt = (answer_format or "math").lower()
+        eff_max_tok = min(int(max_answer_tokens), 24) if (induced_box and fmt in ("mc", "numeric")) else int(max_answer_tokens)
+        payload = dict(
+            model=self.model,
+            prompt=probe_prompt,
+            max_tokens=eff_max_tok,
+            temperature=0.0,
+            logprobs=1,
         )
+        if induced_box:
+            payload["stop"] = ["\n"] if fmt in ("mc", "numeric") else ["\n\n"]
+        res = self._post(payload)
         choice = res["choices"][0]
         text = str(choice.get("text", ""))
         tok = int(res.get("usage", {}).get("completion_tokens", 0))
         lp_info = choice.get("logprobs") or {}
         tok_lps = lp_info.get("token_logprobs") or []
         tok_strs = lp_info.get("tokens")
-        ans = parse_live_answer(text, answer_format=answer_format, valid_letters=valid_letters)
-        conf = compute_boxed_confidence(text, tok_lps, tok_strs) if ans is not None else None
+        if induced_box:
+            ans, content_end = parse_induced_boxed_answer(
+                text, answer_format=answer_format, valid_letters=valid_letters
+            )
+            conf = (
+                compute_induced_boxed_confidence(text, content_end, tok_lps, tok_strs)
+                if (ans is not None and content_end is not None)
+                else None
+            )
+        else:
+            ans = parse_live_answer(text, answer_format=answer_format, valid_letters=valid_letters)
+            conf = compute_boxed_confidence(text, tok_lps, tok_strs) if ans is not None else None
         return ans, conf, tok, text
 
 
@@ -229,7 +257,7 @@ class LiveConcurrentHarness:
         grid_every: int = 512,
         slo_e2e_s: float = 45.0,
         same_fn: Optional[Callable[[Optional[str], Optional[str]], bool]] = None,
-        max_answer_tokens: int = 192,
+        max_answer_tokens: int = 64,
         trace_interval_s: float = 0.25,
     ):
         self.client = client
@@ -705,7 +733,7 @@ def main(argv=None) -> int:
     ap.add_argument("--arrival-seed", type=int, default=777)
     ap.add_argument("--max-concurrency", type=int, default=12)
     ap.add_argument("--grid-every", type=int, default=512)
-    ap.add_argument("--max-answer-tokens", type=int, default=192)
+    ap.add_argument("--max-answer-tokens", type=int, default=64)
     ap.add_argument("--kv-shed-watermark", type=float, default=0.92)
     ap.add_argument("--request-timeout-s", type=float, default=3600.0, help="Per-HTTP completion timeout in seconds")
     ap.add_argument("--slo-s", type=float, default=45.0)

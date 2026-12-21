@@ -65,7 +65,11 @@ def _render_job_records(
         budgets = [min(b, int(max_budget)) for b in budgets]
     dataset = str(cell_meta.get("dataset", plan_path.parent.name))
     answer_format = str(cell_meta.get("answer_format", "math"))
-    forced_suffix = str(plan.get("cfg", {}).get("decoding", {}).get("forced_answer_suffix", "\n</think>\n\n"))
+    base_close = str(plan.get("cfg", {}).get("decoding", {}).get("forced_answer_suffix", "\n</think>\n\n"))
+    inducer = str(plan.get("cfg", {}).get("atp_validation", {}).get("answer_inducer", "**Final Answer**\n\\boxed{"))
+    # Combine think-close suffix with the ACL paper's boxed answer inducer so live readouts emit
+    # compact boxed answers (~2-25 tokens) instead of multi-paragraph summaries.
+    forced_suffix = base_close.rstrip("\n") + "\n\n" + inducer.lstrip("\n")
 
     block_jobs = [j for j in sorted(plan["jobs"], key=lambda x: x["order"]) if int(j["block"]) == int(block)]
     job_by_id = {str(j["task_id"]): j for j in block_jobs}
