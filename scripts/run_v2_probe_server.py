@@ -158,9 +158,10 @@ def run_suite(
 
     for run_dir, plan in discovered:
         print(f"\n[LOAD] {run_dir.name} ...", flush=True)
-        cell: CellDataset = load_server_cell(run_dir, plan, every=every)
+        cell: CellDataset = load_server_cell(run_dir, grid_every=every)
         base_hw = hw_map["qwen"] if "qwen" in cell.model.lower() else hw_map["r1"]
-        hw_cal = calibrate_slo_for_cell(cell, base_hw)
+        slo_s = float(calibrate_slo_for_cell(cell, base_hw))
+        hw_cal = dataclasses.replace(base_hw, slo_e2e_s=slo_s)
         lp = default_load_profile_for_model(cell.model)
         load_mult = float(max(lp["c2_bursty_scales"]))
 
@@ -179,7 +180,7 @@ def run_suite(
                 s = dict(res.summary)
                 row = dict(
                     probe="bursty_wave",
-                    cell=cell.cell_id,
+                    cell=cell.cell_name,
                     model=cell.model,
                     dataset=cell.dataset,
                     kv_capacity_tokens=hw_cal.kv_capacity_tokens,
@@ -207,7 +208,7 @@ def run_suite(
                 )
                 bursty_rows.append(row)
                 if res.theorem1_audit is not None:
-                    audits.append(dict(probe="bursty_wave", cell=cell.cell_id, kv=hw_cal.kv_capacity_tokens, seed=seed, policy=pname, **res.theorem1_audit))
+                    audits.append(dict(probe="bursty_wave", cell=cell.cell_name, kv=hw_cal.kv_capacity_tokens, seed=seed, policy=pname, **res.theorem1_audit))
 
         # --- Probe 2: Tight KV (16k & 24k) on MMLU-Pro ---
         if "mmlu" in cell.dataset.lower():
@@ -225,7 +226,7 @@ def run_suite(
                         s = dict(res.summary)
                         tight_rows.append(dict(
                             probe="tight_kv",
-                            cell=cell.cell_id,
+                            cell=cell.cell_name,
                             model=cell.model,
                             dataset=cell.dataset,
                             kv_capacity_tokens=kv_cap,
@@ -248,7 +249,7 @@ def run_suite(
                             thm1_residual=0.0 if res.theorem1_audit is None else float(res.theorem1_audit["identity_residual"]),
                         ))
                         if res.theorem1_audit is not None:
-                            audits.append(dict(probe="tight_kv", cell=cell.cell_id, kv=kv_cap, seed=seed, policy=pname, **res.theorem1_audit))
+                            audits.append(dict(probe="tight_kv", cell=cell.cell_name, kv=kv_cap, seed=seed, policy=pname, **res.theorem1_audit))
 
     df_b = pd.DataFrame(bursty_rows)
     df_t = pd.DataFrame(tight_rows)
